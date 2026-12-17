@@ -158,6 +158,63 @@ class _StrixAcpClient:
         pass
 
 
+def _flatten_choices(options: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """(value, name) pairs of a select option, whether its choices are flat or grouped."""
+    out: list[tuple[str, str]] = []
+    for item in options:
+        if "value" in item:
+            out.append((str(item["value"]), str(item.get("name") or item["value"])))
+        else:
+            out.extend(_flatten_choices(item.get("options") or []))
+    return out
+
+
+def pick_model_value(config_options: list[dict[str, Any]], requested: str) -> tuple[str, str]:
+    """Resolve ``requested`` to ``(config_id, value)`` of the agent's model option.
+
+    Matches, in order: the exact value, the exact name, a value ending in
+    ``/<requested>``, then a single value or name containing it (all case-insensitive).
+    Raises :class:`AcpBackendError` when the agent offers no model option or the
+    request matches nothing, or more than one choice.
+    """
+    option = next(
+        (
+            o
+            for o in config_options
+            if o.get("type", "select") == "select"
+            and (o.get("category") == "model" or o.get("id") == "model")
+        ),
+        None,
+    )
+    if option is None:
+        raise AcpBackendError(
+            "This ACP agent does not offer model selection over ACP, so the model in "
+            "STRIX_LLM cannot be applied. Use plain acp/<agent> and set the model in the "
+            "agent's own configuration."
+        )
+    choices = _flatten_choices(option.get("options") or [])
+    want = requested.strip().lower()
+    for matches in (
+        [v for v, _ in choices if v.lower() == want],
+        [v for v, n in choices if n.lower() == want],
+        [v for v, _ in choices if v.lower().endswith("/" + want)],
+        [v for v, n in choices if want in v.lower() or want in n.lower()],
+    ):
+        unique = list(dict.fromkeys(matches))
+        if len(unique) == 1:
+            return str(option["id"]), unique[0]
+        if len(unique) > 1:
+            shown = ", ".join(unique[:10])
+            raise AcpBackendError(
+                f"Model {requested!r} is ambiguous for this agent. Matches: {shown}"
+                f"{' ...' if len(unique) > 10 else ''}. Use the full id."
+            )
+    sample = ", ".join(v for v, _ in choices[:10])
+    raise AcpBackendError(
+        f"The ACP agent has no model matching {requested!r}. Some it offers: {sample}"
+    )
+
+
 def _session_meta(spec: AcpAgentSpec, instructions: str) -> dict[str, Any]:
     """``_meta`` for ``session/new``, per agent."""
     if spec.name != "claude":
@@ -293,6 +350,13 @@ async def _drive(
             ) from exc
         raise
     session_id = session.session_id
+    if spec.model and spec.name != "claude":
+        # Claude takes its model through the session options above; other agents
+        # expose theirs as a config option to set after the session exists.
+        dumped = session.model_dump(by_alias=True, exclude_none=True)
+        config_id, value = pick_model_value(dumped.get("configOptions") or [], spec.model)
+        await conn.set_config_option(config_id=config_id, session_id=session_id, value=value)
+        logger.info("ACP agent %s model set to %s", spec.name, value)
 
     prompt = _first_prompt(spec, instructions, task)
     for attempt in range(MAX_FINISH_NUDGES + 1):

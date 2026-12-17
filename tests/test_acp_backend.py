@@ -18,7 +18,12 @@ from mcp.client.streamable_http import streamablehttp_client
 from strix.config import acp as acp_config
 from strix.config import codex
 from strix.core.acp_backend.bridge import ToolBridge, bridge_tools
-from strix.core.acp_backend.runner import AcpBackendError, _StrixAcpClient, run_acp_root
+from strix.core.acp_backend.runner import (
+    AcpBackendError,
+    _StrixAcpClient,
+    pick_model_value,
+    run_acp_root,
+)
 
 
 FAKE_AGENT = Path(__file__).with_name("acp_fake_agent.py")
@@ -182,3 +187,38 @@ async def test_non_claude_agents_need_explicit_host_tools_opt_in(
             root_id="r",
             sandbox_session=None,
         )
+
+
+_MODEL_OPTS: list[dict[str, Any]] = [
+    {"id": "mode", "category": "mode", "type": "select", "options": [{"value": "build"}]},
+    {
+        "id": "model",
+        "category": "model",
+        "type": "select",
+        "options": [
+            {"value": "anthropic/claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
+            {"value": "openai/gpt-6.1", "name": "GPT 6.1"},
+            {
+                "group": "g",
+                "name": "Grouped",
+                "options": [{"value": "opencode-go/muse-ember-1.1", "name": "Muse Ember"}],
+            },
+        ],
+    },
+]
+
+
+def test_pick_model_value_matches_exact_name_suffix_and_group() -> None:
+    assert pick_model_value(_MODEL_OPTS, "openai/gpt-6.1") == ("model", "openai/gpt-6.1")
+    assert pick_model_value(_MODEL_OPTS, "gpt 6.1") == ("model", "openai/gpt-6.1")
+    assert pick_model_value(_MODEL_OPTS, "claude-sonnet-5-5")[1] == "anthropic/claude-sonnet-5-5"
+    assert pick_model_value(_MODEL_OPTS, "muse")[1] == "opencode-go/muse-ember-1.1"
+
+
+def test_pick_model_value_errors() -> None:
+    with pytest.raises(AcpBackendError, match="no model matching"):
+        pick_model_value(_MODEL_OPTS, "nope")
+    with pytest.raises(AcpBackendError, match="ambiguous"):
+        pick_model_value(_MODEL_OPTS, "/")
+    with pytest.raises(AcpBackendError, match="does not offer model selection"):
+        pick_model_value([_MODEL_OPTS[0]], "x")

@@ -31,7 +31,21 @@ The scan ends when the agent calls the finish tool. Shell commands go through th
 | `acp/opencode` | `opencode acp` | opencode on `PATH`, with a provider configured |
 | `acp/pi` | `pi-acp` | an ACP adapter for pi on `PATH` that forwards MCP servers |
 
-`acp/<agent>/<model>` passes a model name to Claude Code (for example `acp/claude/sonnet`). Set `STRIX_ACP_COMMAND` to launch a different ACP agent command.
+## Choosing a model
+
+Add the model after the agent: `acp/<agent>/<model>`.
+
+```bash
+export STRIX_LLM="acp/claude/sonnet"
+export STRIX_LLM="acp/opencode/opencode-go/deepseek-v4-pro"
+```
+
+- **Claude Code:** the name is passed to the adapter as the session model.
+- **opencode, pi and other agents:** Strix reads the agent's ACP model list and sets the match. It tries an exact id, then an exact name, then an id ending in `/<model>`, then a single partial match. If the name matches several choices (the same model under different providers), Strix stops and lists them, so use the full `provider/model` id. If the agent offers no model list over ACP, Strix stops and tells you to set the model in the agent's own config.
+
+With no model, the agent uses its own default.
+
+Set `STRIX_ACP_COMMAND` to launch a different ACP agent command.
 
 ### Claude Code
 
