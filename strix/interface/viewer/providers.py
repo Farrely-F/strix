@@ -161,6 +161,15 @@ def save_config(body: dict[str, Any]) -> dict[str, Any]:
         for alias in llm_field_aliases("api_key"):
             updates[alias] = None
         updates[llm_field_aliases("api_key")[0]] = api_key or None
+    # A stored key belongs to the destination it was saved with. If the provider
+    # or base URL changes and no new key is typed, drop it instead of sending it
+    # somewhere new.
+    saved = load_settings().llm
+    if api_key is None and not _same_destination(
+        model, api_base, saved.model or "", saved.api_base or ""
+    ):
+        for alias in llm_field_aliases("api_key"):
+            updates[alias] = None
     # A model change makes the stored per-effort sub-agent models stale.
     if model != (read_saved_env().get("STRIX_LLM") or ""):
         for alias in llm_field_aliases("effort_models"):
@@ -168,6 +177,13 @@ def save_config(body: dict[str, Any]) -> dict[str, Any]:
     updates["STRIX_REASONING_EFFORT"] = effort or None
     save_env_values(updates)
     return read_config()
+
+
+def _same_destination(model: str, api_base: str, saved_model: str, saved_base: str) -> bool:
+    """True when ``model``/``api_base`` send to the same place the stored key belongs to."""
+    provider = model.split("/", 1)[0].lower()
+    saved_provider = saved_model.split("/", 1)[0].lower()
+    return provider == saved_provider and api_base.rstrip("/") == saved_base.rstrip("/")
 
 
 def _scrub(text: str, secrets: list[str]) -> str:
@@ -194,9 +210,18 @@ def test_connection(body: dict[str, Any]) -> dict[str, Any]:
             "It is started when a scan runs.",
         }
     typed_key = _clean(body.get("api_key"), limit=8192)
-    api_key = typed_key if typed_key is not None else llm.api_key
-    api_base = _clean(body.get("api_base"))
-    api_base = api_base if api_base is not None else llm.api_base
+    typed_base = _clean(body.get("api_base"))
+    api_base = typed_base if typed_base is not None else llm.api_base or ""
+    if typed_key is not None:
+        api_key: str | None = typed_key
+    elif _same_destination(model, api_base, llm.model or "", llm.api_base or ""):
+        api_key = llm.api_key
+    elif api_base:
+        # A new custom endpoint never receives the stored key, and litellm must
+        # not fall back to a key from the environment for it.
+        api_key = "not-provided"
+    else:
+        api_key = None  # provider's own endpoint; its own env key may apply
     secrets = [api_key or ""]
     try:
         import litellm  # noqa: PLC0415

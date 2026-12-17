@@ -182,3 +182,38 @@ def test_dashboard_serves_with_no_run_and_guards_provider_writes(
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_stored_key_is_dropped_when_the_destination_changes(isolated_config: Path) -> None:
+    providers.save_config(
+        {"model": "openai/a", "api_key": "sk-1", "api_base": "https://good.example/v1"}
+    )
+    providers.save_config({"model": "openai/b", "api_base": "https://good.example/v1/"})
+    assert _saved(isolated_config)["LLM_API_KEY"] == "sk-1"
+    providers.save_config({"model": "openai/b", "api_base": "https://evil.example/v1"})
+    assert "LLM_API_KEY" not in _saved(isolated_config)
+    providers.save_config(
+        {"model": "openai/a", "api_key": "sk-2", "api_base": "https://good.example/v1"}
+    )
+    providers.save_config({"model": "anthropic/c", "api_base": "https://good.example/v1"})
+    assert "LLM_API_KEY" not in _saved(isolated_config)
+
+
+def test_connection_test_never_sends_the_stored_key_to_a_new_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_config: Path,  # noqa: ARG001
+) -> None:
+    providers.save_config(
+        {"model": "openai/a", "api_key": "sk-stored", "api_base": "https://good.example/v1"}
+    )
+    seen: list[dict[str, Any]] = []
+
+    def fake(**kwargs: Any) -> Any:
+        seen.append(kwargs)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr("litellm.completion", fake)
+    providers.test_connection({"model": "openai/a", "api_base": "https://evil.example/v1"})
+    providers.test_connection({"model": "openai/a", "api_base": "https://good.example/v1"})
+    assert seen[0]["api_key"] == "not-provided"
+    assert seen[1]["api_key"] == "sk-stored"
