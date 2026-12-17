@@ -10,11 +10,15 @@ Claude Agent SDK and uses the user's own Claude Code installation and login.
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import shlex
 import shutil
 from dataclasses import dataclass
 
+
+logger = logging.getLogger(__name__)
 
 ACP_PREFIX = "acp/"
 
@@ -72,6 +76,53 @@ def _claude_command() -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
     return (npx, "-y", "@agentclientprotocol/claude-agent-acp"), tuple(env)
 
 
+_OPENCODE_CONFIG_ENV = "OPENCODE_CONFIG_CONTENT"
+# opencode's own host tools (permission actions). Denied in every opencode agent,
+# subagents included, so the agent works through Strix's MCP tools; ``execute``
+# (opencode's wrapper that runs MCP tools) stays allowed. opencode otherwise runs
+# host shell commands without asking, and its subagents probe the host for the target.
+_OPENCODE_DENIED_ACTIONS = (
+    "shell",
+    "bash",
+    "read",
+    "edit",
+    "write",
+    "apply_patch",
+    "glob",
+    "grep",
+    "list",
+    "lsp",
+    "subagent",
+    "task",
+    "webfetch",
+    "websearch",
+    "external_directory",
+    # Asks the user through the opencode UI, which an ACP scan never answers.
+    "question",
+)
+
+
+def _opencode_env() -> tuple[tuple[str, str], ...]:
+    """``OPENCODE_CONFIG_CONTENT`` that denies opencode's host tools, merged with the user's."""
+    rules: list[object] = [
+        {"action": action, "resource": "*", "effect": "deny"} for action in _OPENCODE_DENIED_ACTIONS
+    ]
+    config: dict[str, object] = {}
+    existing = os.environ.get(_OPENCODE_CONFIG_ENV, "").strip()
+    if existing:
+        try:
+            parsed = json.loads(existing)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            config = parsed
+        else:
+            logger.warning("Ignoring %s: it is not a JSON object", _OPENCODE_CONFIG_ENV)
+    previous = config.get("permissions")
+    config["permissions"] = [*(previous if isinstance(previous, list) else []), *rules]
+    return ((_OPENCODE_CONFIG_ENV, json.dumps(config)),)
+
+
 def _binary_command(binary: str, *args: str, hint: str) -> tuple[str, ...]:
     path = shutil.which(binary)
     if path is None:
@@ -90,7 +141,11 @@ def resolve_agent(model_name: str) -> AcpAgentSpec:
     override = os.environ.get(_COMMAND_ENV, "").strip()
     if override:
         claude = shutil.which("claude") if agent == "claude" else None
-        override_env = (("CLAUDE_CODE_EXECUTABLE", claude),) if claude else ()
+        override_env: tuple[tuple[str, str], ...] = (
+            (("CLAUDE_CODE_EXECUTABLE", claude),) if claude else ()
+        )
+        if agent == "opencode":
+            override_env = _opencode_env()
         return AcpAgentSpec(agent, tuple(shlex.split(override)), override_env, model)
     if agent == "claude":
         command, env = _claude_command()
@@ -99,7 +154,7 @@ def resolve_agent(model_name: str) -> AcpAgentSpec:
         command = _binary_command(
             "opencode", "acp", hint="Install opencode (https://opencode.ai) to use acp/opencode."
         )
-        return AcpAgentSpec(agent, command, (), model)
+        return AcpAgentSpec(agent, command, _opencode_env(), model)
     if agent == "pi":
         command = _binary_command(
             "pi-acp",

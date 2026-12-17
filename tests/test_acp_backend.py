@@ -559,13 +559,322 @@ async def test_transient_agent_error_is_retried(monkeypatch: pytest.MonkeyPatch)
 
 async def test_permanent_agent_error_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(runner_module, "TRANSIENT_RETRY_BASE_SECONDS", 0.0)
-    with pytest.raises(RequestError, match="Free usage limit reached"):
+    with pytest.raises(AcpBackendError, match="Free usage limit reached") as caught:
         await _drive_flaky(1, "Internal error: Free usage limit reached")
+    assert "pick another model" in str(caught.value)
 
 
 async def test_transient_errors_give_up_after_the_retry_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(runner_module, "TRANSIENT_RETRY_BASE_SECONDS", 0.0)
-    with pytest.raises(RequestError, match="service failure"):
+    with pytest.raises(AcpBackendError, match=r"kept failing.*service failure"):
         await _drive_flaky(99, "Internal service failure")
+
+
+# --- Failure handling: agent errors, crashes, stalls, stop reasons, user messages ---
+
+
+async def _drive_conn(conn: Any, coordinator: Any, client: Any, name: str = "opencode") -> None:
+    await _drive(
+        conn,
+        client,
+        spec=acp_config.AcpAgentSpec(name=name, command=("x",)),
+        instructions="",
+        task="scan",
+        bridge_url="http://127.0.0.1:1/mcp/",
+        bridge_token="t",  # noqa: S106
+        cwd="/tmp",  # noqa: S108
+        coordinator=coordinator,
+        root_id="root",
+    )
+
+
+class _ScriptConn(_FakeConn):
+    """Answers each prompt with the next stop reason; finishes the scan when they run out."""
+
+    def __init__(self, client: Any, coordinator: Any, stops: list[str]) -> None:
+        super().__init__(client, coordinator, deny_turns=0)
+        self.stops = list(stops)
+
+    async def prompt(self, *, session_id: str, prompt: list[Any]) -> Any:
+        if self.stops:
+            self.prompts.append(prompt[0].text)
+            return SimpleNamespace(stop_reason=self.stops.pop(0))
+        return await super().prompt(session_id=session_id, prompt=prompt)
+
+
+async def test_turn_caps_continue_the_scan_with_their_own_prompt() -> None:
+    coordinator = SimpleNamespace(statuses={"root": "running"}, budget_stopped=False)
+    client = _StrixAcpClient(root_id="root", tool_names=["exec_command"])
+    conn = _ScriptConn(client, coordinator, ["max_tokens", "max_turn_requests", "max_tokens"])
+    await _drive_conn(conn, coordinator, client)
+    assert len(conn.prompts) == 4
+    assert all("length limit" in p for p in conn.prompts[1:])
+    assert coordinator.statuses["root"] == "completed"
+
+
+async def test_refusal_still_ends_the_scan() -> None:
+    coordinator = SimpleNamespace(statuses={"root": "running"}, budget_stopped=False)
+    client = _StrixAcpClient(root_id="root", tool_names=["exec_command"])
+    with pytest.raises(AcpBackendError, match="refusal"):
+        await _drive_conn(_ScriptConn(client, coordinator, ["refusal"]), coordinator, client)
+
+
+@pytest.mark.parametrize(
+    ("agent", "message", "hint"),
+    [
+        ("opencode", "Authentication required: provider authentication required", "auth login"),
+        ("claude", "Authentication required", "/login"),
+    ],
+)
+async def test_prompt_time_auth_error_is_actionable(agent: str, message: str, hint: str) -> None:
+    coordinator = SimpleNamespace(statuses={"root": "running"}, budget_stopped=False)
+    client = _StrixAcpClient(root_id="root", tool_names=["exec_command"])
+    conn = _FlakyConn(client, coordinator, 99, message)
+    with pytest.raises(AcpBackendError, match="not signed in") as caught:
+        await _drive_conn(conn, coordinator, client, name=agent)
+    assert hint in str(caught.value)
+    assert len(conn.prompts) == 1  # not retried
+
+
+async def test_session_auth_error_code_is_actionable() -> None:
+    coordinator = SimpleNamespace(statuses={"root": "running"}, budget_stopped=False)
+    client = _StrixAcpClient(root_id="root", tool_names=["exec_command"])
+
+    class _Conn(_FakeConn):
+        async def new_session(self, **_kw: Any) -> Any:
+            raise RequestError(-32000, "Authentication required")
+
+    with pytest.raises(AcpBackendError, match="auth login"):
+        await _drive_conn(_Conn(client, coordinator, 0), coordinator, client)
+
+
+async def test_stop_during_retry_backoff_ends_promptly(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner_module, "TRANSIENT_RETRY_BASE_SECONDS", 120.0)
+    coordinator = SimpleNamespace(statuses={"root": "running"}, budget_stopped=False)
+    client = _StrixAcpClient(root_id="root", tool_names=["exec_command"])
+
+    class _Conn(_FakeConn):
+        async def prompt(self, *, session_id: str, prompt: list[Any]) -> Any:  # noqa: ARG002
+            self.prompts.append(prompt[0].text)
+            coordinator.statuses["root"] = "stopped"
+            raise RequestError(-32603, "Internal service failure")
+
+    conn = _Conn(client, coordinator, 0)
+    await asyncio.wait_for(_drive_conn(conn, coordinator, client), timeout=10)
+    assert len(conn.prompts) == 1
+
+
+class _HangingConn(_FakeConn):
+    """Its first turn never progresses; a cancel ends it unless ``ignore_cancel``."""
+
+    def __init__(self, client: Any, coordinator: Any, *, ignore_cancel: bool = False) -> None:
+        super().__init__(client, coordinator, deny_turns=0)
+        self.ignore_cancel = ignore_cancel
+        self.cancelled = asyncio.Event()
+
+    async def prompt(self, *, session_id: str, prompt: list[Any]) -> Any:
+        if not self.prompts:
+            self.prompts.append(prompt[0].text)
+            await self.cancelled.wait()
+            if self.ignore_cancel:
+                await asyncio.Event().wait()
+            return SimpleNamespace(stop_reason="cancelled")
+        return await super().prompt(session_id=session_id, prompt=prompt)
+
+    async def cancel(self, **_kw: Any) -> None:
+        self.cancelled.set()
+
+
+async def test_stalled_turn_is_cancelled_and_nudged(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner_module, "TURN_IDLE_TIMEOUT_SECONDS", 0.0)
+    coordinator = SimpleNamespace(statuses={"root": "running"}, budget_stopped=False)
+    client = _StrixAcpClient(root_id="root", tool_names=["exec_command"])
+    conn = _HangingConn(client, coordinator)
+    await asyncio.wait_for(_drive_conn(conn, coordinator, client), timeout=10)
+    assert "stalled" in conn.prompts[1]
+    assert coordinator.statuses["root"] == "completed"
+
+
+async def test_stalled_agent_that_ignores_cancel_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner_module, "TURN_IDLE_TIMEOUT_SECONDS", 0.0)
+    monkeypatch.setattr(runner_module, "CANCEL_GRACE_SECONDS", 0.0)
+    coordinator = SimpleNamespace(statuses={"root": "running"}, budget_stopped=False)
+    client = _StrixAcpClient(root_id="root", tool_names=["exec_command"])
+    conn = _HangingConn(client, coordinator, ignore_cancel=True)
+    with pytest.raises(AcpBackendError, match="stopped responding"):
+        await asyncio.wait_for(_drive_conn(conn, coordinator, client), timeout=10)
+
+
+async def test_a_running_strix_tool_call_keeps_the_turn_alive() -> None:
+    activity = runner_module.Activity()
+    seen: list[float] = []
+
+    class _SlowSandbox(_FakeSandbox):
+        async def exec(self, *command: str, **kw: Any) -> SimpleNamespace:
+            activity.last -= 10_000  # long ago, as during an hour-long command
+            seen.append(activity.idle_for())
+            return await super().exec(*command, **kw)
+
+    bridge = ToolBridge(
+        tools=[], context={"agent_id": "r"}, sandbox_session=_SlowSandbox(), activity=activity
+    )
+    assert "[exit code 0]" in await bridge.call("exec_command", {"cmd": "sleep 3600"})
+    assert seen == [0.0]
+    assert activity.busy == 0
+    assert activity.idle_for() < 5
+
+
+async def test_user_message_during_a_turn_is_delivered_as_the_next_prompt() -> None:
+    coordinator = AgentCoordinator()
+    await coordinator.register("root", "Root Agent", None)
+    await coordinator.set_status("root", "running")
+    client = _StrixAcpClient(root_id="root", tool_names=["exec_command"])
+
+    class _Conn(_HangingConn):
+        async def prompt(self, *, session_id: str, prompt: list[Any]) -> Any:
+            if not self.prompts:
+                assert await coordinator.send("root", {"from": "user", "content": "test /admin"})
+                assert coordinator.statuses["root"] == "waiting"
+            elif len(self.prompts) == 1:
+                self.prompts.append(prompt[0].text)
+                assert coordinator.statuses["root"] == "running"
+                await coordinator.set_status("root", "completed")
+                return SimpleNamespace(stop_reason="end_turn")
+            return await super().prompt(session_id=session_id, prompt=prompt)
+
+    conn = _Conn(client, coordinator)
+    await asyncio.wait_for(_drive_conn(conn, coordinator, client), timeout=10)
+    assert conn.cancelled.is_set()  # the running turn was cut short for the message
+    assert "test /admin" in conn.prompts[1]
+    assert coordinator.statuses["root"] == "completed"
+
+
+def _fake_agent_spec(tmp_path: Path, mode: str) -> acp_config.AcpAgentSpec:
+    return acp_config.AcpAgentSpec(
+        name="claude",
+        command=(sys.executable, str(FAKE_AGENT), str(tmp_path / "report.json")),
+        env=(("FAKE_ACP_MODE", mode),),
+        isolated=True,
+    )
+
+
+async def _run_fake_agent(spec: acp_config.AcpAgentSpec) -> SimpleNamespace:
+    coordinator = SimpleNamespace(statuses={"root": "running"}, budget_stopped=False)
+    await asyncio.wait_for(
+        run_acp_root(
+            spec=spec,
+            instructions="",
+            task="scan it",
+            agent_tools=[_tool("finish_scan", [])],
+            context={"agent_id": "root", "coordinator": coordinator},
+            coordinator=coordinator,  # type: ignore[arg-type]
+            root_id="root",
+            sandbox_session=_FakeSandbox(),
+        ),
+        timeout=60,
+    )
+    return coordinator
+
+
+async def test_agent_writing_lots_to_stderr_does_not_freeze(tmp_path: Path) -> None:
+    coordinator = await _run_fake_agent(_fake_agent_spec(tmp_path, "stderr_flood"))
+    assert coordinator.statuses["root"] == "completed"
+
+
+async def test_agent_crash_mid_scan_is_reported_with_its_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stopped: list[bool] = []
+    real_stop = ToolBridge.stop
+
+    async def stop(self: ToolBridge) -> None:
+        stopped.append(True)
+        await real_stop(self)
+
+    monkeypatch.setattr(ToolBridge, "stop", stop)
+    with pytest.raises(AcpBackendError, match="closed the connection") as caught:
+        await _run_fake_agent(_fake_agent_spec(tmp_path, "die_on_prompt"))
+    assert "exit code 3" in str(caught.value)
+    assert "fatal: model crashed" in str(caught.value)
+    assert stopped == [True]
+
+
+async def test_unresponsive_agent_startup_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner_module, "STARTUP_TIMEOUT_SECONDS", 1.0)
+    with pytest.raises(AcpBackendError, match="did not answer the ACP handshake within 1s"):
+        await _run_fake_agent(_fake_agent_spec(tmp_path, "hang_init"))
+
+
+class _RaisingSandbox:
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+
+    async def exec(self, *_command: str, **_kw: Any) -> Any:
+        raise self.exc
+
+
+@pytest.mark.parametrize(
+    ("arguments", "sandbox", "expected"),
+    [
+        ("not a dict", _FakeSandbox(), "JSON object"),
+        ({}, _FakeSandbox(), "non-empty `cmd`"),
+        ({"cmd": "a\x00b"}, _RaisingSandbox(ValueError("embedded null byte")), "null byte"),
+        ({"cmd": "id"}, _RaisingSandbox(RuntimeError("container gone")), "container gone"),
+        ({"cmd": "id"}, _RaisingSandbox(TimeoutError()), "timed out after 120s"),
+    ],
+)
+async def test_bridge_exec_failures_come_back_as_text(
+    arguments: Any, sandbox: Any, expected: str
+) -> None:
+    bridge = ToolBridge(tools=[], context={"agent_id": "r"}, sandbox_session=sandbox)
+    assert expected in await bridge.call("exec_command", arguments)
+
+
+@pytest.mark.parametrize(
+    ("value", "seconds"),
+    [
+        (True, 120.0),
+        ("30", 30.0),
+        ("soon", 120.0),
+        (-5, 120.0),
+        (float("nan"), 120.0),
+        (9e9, 3600.0),
+    ],
+)
+async def test_bridge_exec_timeout_is_sane(value: Any, seconds: float) -> None:
+    timeouts: list[float] = []
+
+    class _Sandbox(_FakeSandbox):
+        async def exec(self, *command: str, **kw: Any) -> SimpleNamespace:
+            timeouts.append(kw["timeout"])
+            return await super().exec(*command, **kw)
+
+    bridge = ToolBridge(tools=[], context={"agent_id": "r"}, sandbox_session=_Sandbox())
+    await bridge.call("exec_command", {"cmd": "id", "timeout_seconds": value})
+    assert timeouts == [seconds]
+
+
+def test_opencode_host_tools_are_denied_in_its_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("STRIX_ACP_COMMAND", raising=False)
+    monkeypatch.setattr(acp_config.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setenv(
+        "OPENCODE_CONFIG_CONTENT",
+        json.dumps(
+            {"model": "x/y", "permissions": [{"action": "a", "resource": "*", "effect": "ask"}]}
+        ),
+    )
+    spec = acp_config.resolve_agent("acp/opencode")
+    assert not spec.isolated  # still behind STRIX_ACP_ALLOW_HOST_TOOLS
+    config = json.loads(dict(spec.env)["OPENCODE_CONFIG_CONTENT"])
+    assert config["model"] == "x/y"
+    rules = config["permissions"]
+    assert rules[0] == {"action": "a", "resource": "*", "effect": "ask"}
+    denied = {r["action"] for r in rules[1:] if r["effect"] == "deny" and r["resource"] == "*"}
+    assert {"shell", "read", "edit", "subagent", "task", "webfetch", "question"} <= denied
+    # ``execute`` is how opencode runs MCP (Strix) tools; it must stay usable.
+    assert "execute" not in denied
+    assert "*" not in denied

@@ -46,6 +46,7 @@ SERVER_NAME = "strix"
 EXEC_TOOL = "exec_command"
 _DEFAULT_EXEC_TIMEOUT = 120.0
 _MAX_EXEC_TIMEOUT = 3600.0
+_EXEC_TIMEOUT_SLACK = 30.0
 
 # Tools that only make sense inside Strix's own agent loop, or that need the
 # multi-agent graph, which the ACP backend does not support yet.
@@ -96,8 +97,11 @@ class ToolBridge:
         tools: Sequence[FunctionTool],
         context: dict[str, Any],
         sandbox_session: Any,
+        activity: Any = None,
     ) -> None:
         self._tools = {tool.name: tool for tool in tools if tool.name != EXEC_TOOL}
+        # Optional ``runner.Activity``: a running tool call counts as the agent being busy.
+        self._activity = activity
         self._context = context
         self._sandbox = sandbox_session
         self.token = secrets.token_urlsafe(32)
@@ -140,8 +144,22 @@ class ToolBridge:
 
         return server
 
-    async def call(self, name: str, arguments: dict[str, Any]) -> str:
+    async def call(self, name: str, arguments: Any) -> str:
         """Run one tool and return its result as text. Errors come back as text too."""
+        activity = self._activity
+        if activity is not None:
+            activity.busy += 1
+            activity.touch()
+        try:
+            return await self._call(name, arguments)
+        finally:
+            if activity is not None:
+                activity.busy -= 1
+                activity.touch()
+
+    async def _call(self, name: str, arguments: Any) -> str:
+        if not isinstance(arguments, dict):
+            return f"{name} needs its arguments as a JSON object, got {type(arguments).__name__}."
         try:
             if name == EXEC_TOOL:
                 return await self._exec(arguments)
@@ -167,12 +185,7 @@ class ToolBridge:
         if not isinstance(cmd, str) or not cmd.strip():
             return "exec_command needs a non-empty `cmd` string."
         workdir = arguments.get("workdir")
-        timeout = arguments.get("timeout_seconds")
-        timeout_s = (
-            min(float(timeout), _MAX_EXEC_TIMEOUT)
-            if isinstance(timeout, int | float) and timeout > 0
-            else _DEFAULT_EXEC_TIMEOUT
-        )
+        timeout_s = _exec_timeout(arguments.get("timeout_seconds"))
         ctx = ToolContext(
             self._context,
             tool_name=EXEC_TOOL,
@@ -189,7 +202,12 @@ class ToolBridge:
         if isinstance(workdir, str) and workdir.strip():
             script = f"cd {shlex.quote(workdir)} && {cmd}"
         try:
-            result = await self._sandbox.exec("bash", "-lc", script, timeout=timeout_s, shell=False)
+            # The outer limit backs up the sandbox's own: a call that never returns
+            # would hold the agent's turn (and the idle watchdog) forever.
+            result = await asyncio.wait_for(
+                self._sandbox.exec("bash", "-lc", script, timeout=timeout_s, shell=False),
+                timeout=timeout_s + _EXEC_TIMEOUT_SLACK,
+            )
         except (TimeoutError, ExecTimeoutError):
             return f"Command timed out after {int(timeout_s)}s."
         out = result.stdout.decode("utf-8", errors="replace")
@@ -268,6 +286,19 @@ class ToolBridge:
             with contextlib.suppress(OSError):
                 self._sock.close()
         self._server = self._serve_task = self._sock = None
+
+
+def _exec_timeout(value: Any) -> float:
+    """The exec timeout an agent asked for, clamped; numbers sent as strings count too."""
+    if isinstance(value, bool):
+        return _DEFAULT_EXEC_TIMEOUT
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return _DEFAULT_EXEC_TIMEOUT
+    if not seconds > 0:  # also rejects NaN
+        return _DEFAULT_EXEC_TIMEOUT
+    return min(seconds, _MAX_EXEC_TIMEOUT)
 
 
 def _as_text(output: Any) -> str:

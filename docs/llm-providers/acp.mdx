@@ -23,7 +23,16 @@ An ACP agent runs its own loop, so Strix cannot use it as a plain model. Strix l
 
 The scan ends when the agent calls the finish tool. Shell commands go through the same action-approval check as on the normal path.
 
-The TUI shows the agent's messages and tool calls as they happen, and stopping the root agent cancels the agent's current turn. The `-n` status panel shows how many tool calls the agent has made.
+The TUI shows the agent's messages and tool calls as they happen, and stopping the root agent cancels the agent's current turn. A message you send to the root agent in the TUI cancels the current turn and is given to the agent as its next prompt. The `-n` status panel shows how many tool calls the agent has made.
+
+## When the agent misbehaves
+
+- **Temporary errors** (an overloaded or failing model service) are retried with a backoff, up to 6 times in a row.
+- **Sign-in and quota errors** stop the scan with a message saying what to do (for example `opencode auth login`, or picking another model).
+- **A turn that hits the agent's own length limit** (`max_tokens`, `max_turn_requests`) is continued.
+- **A host tool the agent tries** is refused, and the agent is told to use the Strix tools instead.
+- **A stalled turn** (no activity for 15 minutes while no Strix tool call is running) is cancelled and the agent is told to continue. A long `exec_command` does not count as a stall. After 3 stalls in a row the scan fails.
+- **An agent that does not start** (no answer within 3 minutes, for example an `npx` download with no network) or **exits mid-scan** fails the scan with its exit code and the last lines of its error output.
 
 ## Agents
 
@@ -57,7 +66,7 @@ Claude Code's built-in tools (Bash, Read, Edit...) are switched off for the scan
 
 ### opencode and pi
 
-Only `acp/claude` is isolated. opencode and pi keep their own built-in shell and file tools, which run on your machine and cannot be switched off over ACP. Strix therefore refuses to start them unless you opt in:
+Only `acp/claude` is isolated. opencode and pi keep their own built-in shell and file tools, which run on your machine and cannot be switched off over ACP. For opencode, Strix also passes an `OPENCODE_CONFIG_CONTENT` that denies its shell, file, web, question and subagent tools in every opencode agent, merged into any `OPENCODE_CONFIG_CONTENT` you already set. This is a best-effort guard that depends on opencode honouring its config. Strix therefore refuses to start either agent unless you opt in:
 
 ```bash
 export STRIX_ACP_ALLOW_HOST_TOOLS=1
@@ -69,7 +78,7 @@ Setting it means the agent can read and change files on your host during a scan.
 
 This backend currently runs the root agent only:
 
-- no sub-agents (`create_agent` is not offered), and no `--resume`
+- no sub-agents (`create_agent` is not offered; the agent is also told not to use its own subagent or task tools), and no `--resume`
 - no LLM cost or token tracking, and `--max-budget` does not apply
 - no context compaction by Strix; the agent manages its own context
 - tool output is text only (images are omitted)

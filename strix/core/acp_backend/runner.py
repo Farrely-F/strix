@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -71,19 +72,75 @@ _TRANSIENT_MARKERS = (
     "503",
     "504",
 )
-_PERMANENT_MARKERS = ("limit reached", "quota", "billing", "suspended", "authentication")
+_AUTH_MARKERS = (
+    "authentication",
+    "unauthorized",
+    "unauthenticated",
+    "not signed in",
+    "not logged in",
+    "login required",
+    "invalid api key",
+)
+_LIMIT_MARKERS = ("limit reached", "quota", "billing", "credit", "suspended", "insufficient")
+_PERMANENT_MARKERS = _AUTH_MARKERS + _LIMIT_MARKERS
+# JSON-RPC code ACP agents use for "authentication required".
+_AUTH_REQUIRED_CODE = -32000
+
+_SIGN_IN_HINTS = {
+    "claude": "run `claude` once and sign in (`/login`)",
+    "opencode": "run `opencode auth login` for the model's provider, or pick a model that needs "
+    "no login",
+    "pi": "sign in with pi's own CLI",
+}
 
 
 def is_transient_agent_error(exc: BaseException) -> bool:
     """Whether an error from the agent's prompt call is worth retrying after a pause."""
     text = str(exc).lower()
+    if getattr(exc, "code", None) == _AUTH_REQUIRED_CODE:
+        return False
     if any(marker in text for marker in _PERMANENT_MARKERS):
         return False
     return any(marker in text for marker in _TRANSIENT_MARKERS)
 
 
+def agent_error(spec: AcpAgentSpec, exc: BaseException, *, during: str = "the scan") -> Exception:
+    """An actionable :class:`AcpBackendError` for an error the agent returned."""
+    text = str(exc) or exc.__class__.__name__
+    lower = text.lower()
+    if getattr(exc, "code", None) == _AUTH_REQUIRED_CODE or any(
+        marker in lower for marker in _AUTH_MARKERS
+    ):
+        hint = _SIGN_IN_HINTS.get(spec.name, "sign in with the agent's own CLI")
+        return AcpBackendError(
+            f"The {spec.name} ACP agent is not signed in ({text}). To fix it, {hint}, then retry."
+        )
+    if any(marker in lower for marker in _LIMIT_MARKERS):
+        return AcpBackendError(
+            f"The {spec.name} ACP agent's model provider refused the request ({text}). "
+            f"Wait for the limit to reset, or pick another model with acp/{spec.name}/<model>."
+        )
+    return AcpBackendError(f"The {spec.name} ACP agent failed during {during}: {text}")
+
+
 # How many turns a rejected host-tool request may cut short before the scan is abandoned.
 MAX_DENIED_TURNS = 10
+
+# ``initialize``/``session/new``/model selection. Generous: the first ``npx`` run downloads
+# the adapter. A hung or offline adapter must still not hang the scan forever.
+STARTUP_TIMEOUT_SECONDS = 180.0
+
+# A turn with no agent updates and no Strix tool call in flight for this long is
+# cancelled and the agent told to continue. A running ``exec_command`` (up to an
+# hour) is a tool call in flight, so it never trips this.
+TURN_IDLE_TIMEOUT_SECONDS = 900.0
+MAX_IDLE_TURNS = 3
+# How long a turn may keep going after Strix asked the agent to cancel it.
+CANCEL_GRACE_SECONDS = 60.0
+
+# Turns the agent ends at its own per-turn cap (``max_tokens``/``max_turn_requests``)
+# are continued; this bounds a loop that never gets anywhere.
+MAX_TURN_CAP_CONTINUES = 100
 
 # Root statuses that end an ACP scan early (a TUI stop, or a crash elsewhere).
 _HALTED_STATUSES = frozenset({"stopped", "failed", "crashed"})
@@ -120,6 +177,24 @@ class _IgnoreUnhandledNotifications(logging.Filter):
 
 class AcpBackendError(RuntimeError):
     """The ACP agent could not be started or ended the scan abnormally."""
+
+
+class _AgentUnresponsiveError(AcpBackendError):
+    """The agent stopped answering; the caller adds its exit status and stderr."""
+
+
+class Activity:
+    """When the agent last showed signs of life, and how many Strix tool calls are running."""
+
+    def __init__(self) -> None:
+        self.last = time.monotonic()
+        self.busy = 0
+
+    def touch(self) -> None:
+        self.last = time.monotonic()
+
+    def idle_for(self) -> float:
+        return 0.0 if self.busy > 0 else time.monotonic() - self.last
 
 
 _TOOL_PREFIXES = (f"{SERVER_NAME}: ", f"mcp__{SERVER_NAME}__", f"{SERVER_NAME}_", f"{SERVER_NAME}.")
@@ -207,8 +282,10 @@ class _StrixAcpClient:
         tool_names: Sequence[str] = (),
         event_sink: Callable[[str, Any], None] | None = None,
         on_activity: Callable[[int, str], None] | None = None,
+        activity: Activity | None = None,
     ) -> None:
         self._root_id = root_id
+        self.activity = activity or Activity()
         self._event_sink = event_sink
         self._on_activity = on_activity
         # call id -> (tool name, args, finished), as last shown to the live views.
@@ -227,6 +304,7 @@ class _StrixAcpClient:
         options: list[PermissionOption],
         **kwargs: Any,  # noqa: ARG002
     ) -> RequestPermissionResponse:
+        self.activity.touch()
         if self._is_strix_tool(tool_call):
             for kind in ("allow_once", "allow_always"):
                 for option in options:
@@ -268,6 +346,7 @@ class _StrixAcpClient:
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:  # noqa: ARG002
         """Log the agent's work and mirror it as the stream events the live views read."""
+        self.activity.touch()
         kind = getattr(update, "session_update", None)
         if kind == "agent_message_chunk":
             text = getattr(getattr(update, "content", None), "text", None)
@@ -425,7 +504,9 @@ def _first_prompt(spec: AcpAgentSpec, instructions: str, task: Any) -> str:
         "The target and its sources exist ONLY inside that sandbox (under /workspace), not on "
         "this machine. Your own built-in tools (read, glob, grep, list, edit, write, bash, "
         "webfetch, task/subagent) act on the host, cannot see /workspace, and are denied: "
-        "read files with `exec_command` (cat, sed -n, rg) instead. You must end the scan by "
+        "read files with `exec_command` (cat, sed -n, rg) instead. Do not start subagents or "
+        "tasks (they fall back to the same host tools); do all the work yourself in this "
+        "session. You must end the scan by "
         "calling the finish tool.\n\n"
     )
     if spec.name == "claude":
@@ -471,25 +552,46 @@ async def run_acp_root(
         plural = "s" if count != 1 else ""
         report(f"{spec.name} agent at work: {count} tool call{plural}, latest {tool}")
 
+    activity = Activity()
     bridge = ToolBridge(
-        tools=bridge_tools(agent_tools), context=context, sandbox_session=sandbox_session
+        tools=bridge_tools(agent_tools),
+        context=context,
+        sandbox_session=sandbox_session,
+        activity=activity,
     )
     client = _StrixAcpClient(
         root_id=root_id,
         tool_names=bridge.tool_names,
         event_sink=event_sink,
         on_activity=on_activity,
+        activity=activity,
     )
     quiet = _IgnoreUnhandledNotifications()
     logging.getLogger("acp.connection").addFilter(quiet)
     env = {**os.environ, **dict(spec.env)}
     try:
-        url = await bridge.start()
-        with tempfile.TemporaryDirectory(prefix="strix-acp-") as cwd:
+        try:
+            url = await bridge.start()
+        except Exception as exc:
+            raise AcpBackendError(
+                f"Could not start Strix's local tool server for the ACP agent: {exc}"
+            ) from exc
+        # The agent's stderr goes to a file: a pipe nobody reads fills up and
+        # freezes a chatty agent, and the file's tail explains a crash.
+        with (
+            tempfile.TemporaryDirectory(prefix="strix-acp-") as cwd,
+            tempfile.TemporaryFile(prefix="strix-acp-stderr-") as stderr,
+        ):
             logger.info("Starting ACP agent %s: %s", spec.name, " ".join(spec.command))
             report(f"Starting the {spec.name} ACP agent")
             try:
-                ctx = spawn_agent_process(cast("Any", client), *spec.command, env=env, cwd=cwd)
+                ctx = spawn_agent_process(
+                    cast("Any", client),
+                    *spec.command,
+                    env=env,
+                    cwd=cwd,
+                    transport_kwargs={"stderr": stderr},
+                )
                 conn, proc = await ctx.__aenter__()
             except OSError as exc:
                 raise AcpBackendError(f"Could not start ACP agent {spec.name}: {exc}") from exc
@@ -507,6 +609,13 @@ async def run_acp_root(
                     root_id=root_id,
                     report=report,
                 )
+            except (ConnectionError, _AgentUnresponsiveError) as exc:
+                what = (
+                    str(exc)
+                    if isinstance(exc, AcpBackendError)
+                    else f"The {spec.name} ACP agent closed the connection unexpectedly."
+                )
+                raise AcpBackendError(f"{what}{await _exit_detail(proc, stderr)}") from exc
             finally:
                 with contextlib.suppress(Exception, asyncio.CancelledError):
                     await ctx.__aexit__(None, None, None)
@@ -520,32 +629,114 @@ async def run_acp_root(
         await bridge.stop()
 
 
-async def _prompt_turn(conn: Any, session_id: str, prompt: str, halted: Callable[[], bool]) -> Any:
-    """Run one prompt turn, cancelling it as soon as ``halted()`` turns true.
+async def _exit_detail(proc: Any, stderr: Any, *, lines: int = 20) -> str:
+    """The agent's exit code and the end of its stderr, for an error message."""
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(proc.wait(), timeout=2)
+    code = getattr(proc, "returncode", None)
+    detail = f" (agent exit code {code})" if code is not None else " (agent still running)"
+    tail = ""
+    with contextlib.suppress(Exception):
+        stderr.flush()
+        size = stderr.seek(0, os.SEEK_END)
+        stderr.seek(max(0, size - 8192))
+        text = stderr.read().decode("utf-8", errors="replace")
+        tail = "\n".join(text.strip().splitlines()[-lines:])
+    return f"{detail}. Its last output:\n{tail}" if tail else f"{detail}."
 
-    The agent runs a whole turn on its own; a stop from the TUI (or the budget)
-    must still end it promptly rather than when the turn happens to finish.
-    """
 
-    async def cancel_when_halted() -> None:
-        while not halted():
-            await asyncio.sleep(1)
-        logger.info("Root agent was stopped; cancelling the ACP turn")
-        with contextlib.suppress(Exception):
-            await conn.cancel(session_id=session_id)
-
-    watcher = asyncio.create_task(cancel_when_halted())
+async def _startup(awaitable: Any, spec: AcpAgentSpec, step: str) -> Any:
+    """Await one startup request, failing instead of hanging on an unresponsive agent."""
     try:
-        return await conn.prompt(
-            session_id=session_id, prompt=[TextContentBlock(type="text", text=prompt)]
-        )
+        return await asyncio.wait_for(awaitable, STARTUP_TIMEOUT_SECONDS)
+    except TimeoutError as exc:
+        raise _AgentUnresponsiveError(
+            f"The {spec.name} ACP agent did not {step} within {int(STARTUP_TIMEOUT_SECONDS)}s "
+            "(a first run may be downloading the agent; check the network and retry)."
+        ) from exc
+
+
+def _user_waiting(coordinator: Any, root_id: str) -> bool:
+    counts = getattr(coordinator, "pending_counts", None)
+    return isinstance(counts, dict) and counts.get(root_id, 0) > 0
+
+
+async def _take_user_messages(coordinator: Any, root_id: str) -> list[str]:
+    """Drain the messages sent to the root (from the TUI) since the last turn."""
+    if not _user_waiting(coordinator, root_id) or not hasattr(coordinator, "consume_pending"):
+        return []
+    _count, items = await coordinator.consume_pending(root_id, include_items=True)
+    # ``send`` parks the root as waiting for the reply; the agent is about to give it.
+    if coordinator.statuses.get(root_id) == "waiting":
+        await coordinator.set_status(root_id, "running")
+    texts = (str(item.get("content", "")) for item in items if isinstance(item, dict))
+    return [text for text in texts if text.strip()]
+
+
+async def _prompt_turn(
+    conn: Any,
+    session_id: str,
+    prompt: str,
+    halted: Callable[[], bool],
+    *,
+    activity: Activity | None = None,
+    user_waiting: Callable[[], bool] = lambda: False,
+) -> tuple[Any, str | None]:
+    """Run one prompt turn; return its response and why Strix cancelled it, if it did.
+
+    The agent runs a whole turn on its own, so Strix cancels it when the root is
+    stopped (TUI, budget), when the user sent the root a message (delivered as
+    the next prompt), and when the agent went quiet for
+    ``TURN_IDLE_TIMEOUT_SECONDS`` with no Strix tool call running.
+    """
+    turn = asyncio.ensure_future(
+        conn.prompt(session_id=session_id, prompt=[TextContentBlock(type="text", text=prompt)])
+    )
+    checks: tuple[tuple[str, Callable[[], bool]], ...] = (
+        ("halted", halted),
+        ("user_message", user_waiting),
+        (
+            "idle",
+            lambda: activity is not None and activity.idle_for() > TURN_IDLE_TIMEOUT_SECONDS,
+        ),
+    )
+    asked: dict[str, float] = {}
+    try:
+        while True:
+            done, _ = await asyncio.wait({turn}, timeout=1.0)
+            if done:
+                return turn.result(), next(iter(asked), None)
+            for why, hit in checks:
+                if why not in asked and hit():
+                    logger.info("Cancelling the ACP turn (%s)", why)
+                    asked[why] = time.monotonic()
+                    with contextlib.suppress(Exception):
+                        await conn.cancel(session_id=session_id)
+            now = time.monotonic()
+            if "halted" in asked and now - asked["halted"] > CANCEL_GRACE_SECONDS:
+                logger.warning("The ACP agent ignored the cancel; abandoning its turn")
+                return SimpleNamespace(stop_reason="cancelled"), "halted"
+            if "idle" in asked and now - asked["idle"] > CANCEL_GRACE_SECONDS:
+                raise _AgentUnresponsiveError(
+                    "The ACP agent stopped responding and ignored a request to cancel its turn."
+                )
     finally:
-        watcher.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await watcher
+        if not turn.done():
+            turn.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await turn
 
 
-async def _drive(  # noqa: PLR0915
+def _user_prompt(messages: list[str]) -> str:
+    joined = "\n\n".join(messages)
+    return (
+        "The user sent you this message during the scan:\n\n"
+        f"{joined}\n\n"
+        "Act on it, then continue the scan from where you were."
+    )
+
+
+async def _drive(  # noqa: PLR0912, PLR0915
     conn: Any,
     client: _StrixAcpClient,
     *,
@@ -559,15 +750,22 @@ async def _drive(  # noqa: PLR0915
     root_id: str,
     report: Callable[[str], None] = lambda _phase: None,
 ) -> None:
-    init = await conn.initialize(
-        protocol_version=PROTOCOL_VERSION,
-        # No fs, no terminal: the agent has no way to reach the host through us.
-        client_capabilities=ClientCapabilities(
-            fs=FileSystemCapabilities(read_text_file=False, write_text_file=False),
-            terminal=False,
-        ),
-        client_info=Implementation(name="strix", title="Strix", version="1"),
-    )
+    try:
+        init = await _startup(
+            conn.initialize(
+                protocol_version=PROTOCOL_VERSION,
+                # No fs, no terminal: the agent has no way to reach the host through us.
+                client_capabilities=ClientCapabilities(
+                    fs=FileSystemCapabilities(read_text_file=False, write_text_file=False),
+                    terminal=False,
+                ),
+                client_info=Implementation(name="strix", title="Strix", version="1"),
+            ),
+            spec,
+            "answer the ACP handshake",
+        )
+    except RequestError as exc:
+        raise agent_error(spec, exc, during="startup") from exc
     logger.info(
         "ACP agent connected: %s", getattr(getattr(init, "agent_info", None), "name", spec.name)
     )
@@ -577,28 +775,32 @@ async def _drive(  # noqa: PLR0915
         headers=[HttpHeader(name="Authorization", value=f"Bearer {bridge_token}")],
     )
     try:
-        session = await conn.new_session(
-            cwd=cwd, mcp_servers=[mcp], **_session_meta(spec, instructions)
+        session = await _startup(
+            conn.new_session(cwd=cwd, mcp_servers=[mcp], **_session_meta(spec, instructions)),
+            spec,
+            "start a session",
         )
     except RequestError as exc:
-        if getattr(exc, "code", None) == -32000:
-            raise AcpBackendError(
-                f"The {spec.name} ACP agent is not signed in. Log in with its own CLI "
-                f"(e.g. run `{spec.name}` once and sign in) and retry."
-            ) from exc
-        raise
+        raise agent_error(spec, exc, during="session setup") from exc
     session_id = session.session_id
     if spec.model and spec.name != "claude":
         # Claude takes its model through the session options above; other agents
         # expose theirs as a config option to set after the session exists.
         dumped = session.model_dump(by_alias=True, exclude_none=True)
         config_id, value = pick_model_value(dumped.get("configOptions") or [], spec.model)
-        await conn.set_config_option(config_id=config_id, session_id=session_id, value=value)
+        try:
+            await _startup(
+                conn.set_config_option(config_id=config_id, session_id=session_id, value=value),
+                spec,
+                "set the model",
+            )
+        except RequestError as exc:
+            raise agent_error(spec, exc, during=f"selecting model {value!r}") from exc
         logger.info("ACP agent %s model set to %s", spec.name, value)
 
     prompt = _first_prompt(spec, instructions, task)
     report(f"Waiting for the {spec.name} agent to start working")
-    nudges = denials = retries = 0
+    nudges = denials = retries = idles = caps = 0
 
     def halted() -> bool:
         return bool(coordinator.budget_stopped) or (
@@ -607,15 +809,29 @@ async def _drive(  # noqa: PLR0915
 
     while True:
         if halted():
-            await conn.cancel(session_id=session_id)
+            with contextlib.suppress(Exception):
+                await conn.cancel(session_id=session_id)
             return
         client.denied.clear()
+        client.activity.touch()
         try:
-            response = await _prompt_turn(conn, session_id, prompt, halted)
+            response, interrupted = await _prompt_turn(
+                conn,
+                session_id,
+                prompt,
+                halted,
+                activity=client.activity,
+                user_waiting=lambda: _user_waiting(coordinator, root_id),
+            )
         except RequestError as exc:
             client.flush()
-            if not is_transient_agent_error(exc) or retries >= MAX_TRANSIENT_RETRIES:
-                raise
+            if not is_transient_agent_error(exc):
+                raise agent_error(spec, exc) from exc
+            if retries >= MAX_TRANSIENT_RETRIES:
+                raise AcpBackendError(
+                    f"The {spec.name} ACP agent kept failing with a temporary error after "
+                    f"{MAX_TRANSIENT_RETRIES} retries: {exc}"
+                ) from exc
             retries += 1
             delay = min(
                 TRANSIENT_RETRY_BASE_SECONDS * 2 ** (retries - 1), TRANSIENT_RETRY_MAX_SECONDS
@@ -632,7 +848,10 @@ async def _drive(  # noqa: PLR0915
                 f"The {spec.name} agent hit a temporary error; retrying "
                 f"({retries}/{MAX_TRANSIENT_RETRIES})"
             )
-            await asyncio.sleep(delay)
+            # Sleep in slices so a stop from the TUI does not wait out the backoff.
+            deadline = time.monotonic() + delay
+            while not halted() and time.monotonic() < deadline:
+                await asyncio.sleep(min(1.0, deadline - time.monotonic()))
             prompt = (
                 "The previous turn was interrupted by a temporary service error. "
                 "Continue the scan from exactly where you were."
@@ -640,10 +859,29 @@ async def _drive(  # noqa: PLR0915
             continue
         retries = 0
         client.flush()
-        logger.info("ACP turn ended: %s", response.stop_reason)
+        stop = response.stop_reason
+        logger.info("ACP turn ended: %s", stop)
         if coordinator.statuses.get(root_id) == "completed" or halted():
             return
-        if client.denied and response.stop_reason == "cancelled":
+        messages = await _take_user_messages(coordinator, root_id)
+        if messages:
+            prompt = _user_prompt(messages)
+            continue
+        if interrupted == "idle":
+            idles += 1
+            if idles > MAX_IDLE_TURNS:
+                raise _AgentUnresponsiveError(
+                    f"The {spec.name} ACP agent stalled (no activity for "
+                    f"{int(TURN_IDLE_TIMEOUT_SECONDS // 60)} minutes) {idles} times in a row."
+                )
+            logger.warning("ACP agent %s stalled; cancelled its turn and nudged it", spec.name)
+            prompt = (
+                "Your previous turn stalled with no progress and was cancelled. Continue the "
+                "scan from where you were, using the Strix tools."
+            )
+            continue
+        idles = 0
+        if client.denied and stop == "cancelled":
             # Some agents (opencode) end the whole turn when a permission is
             # rejected. The agent tried a host tool; tell it so and carry on.
             denials += 1
@@ -653,14 +891,31 @@ async def _drive(  # noqa: PLR0915
                 )
             prompt = (
                 f"Your attempt to use `{client.denied[0][:200]}` was denied: that is a tool of "
-                "your own host, which is not available in this scan. Do everything through "
-                f"the `{SERVER_NAME}` MCP tools instead; `exec_command` runs commands in the "
-                "pentest sandbox, where the target sources are under /workspace. "
+                "your own host, which is not available in this scan. Do not use your own "
+                "shell, file, web or subagent/task tools; do the work yourself through the "
+                f"`{SERVER_NAME}` MCP tools. `exec_command` runs commands in the pentest "
+                "sandbox, where the target sources are under /workspace. "
                 "Continue the scan from where you were."
             )
             continue
-        if response.stop_reason in {"cancelled", "refusal"}:
-            raise AcpBackendError(f"The ACP agent ended the scan early ({response.stop_reason}).")
+        if interrupted == "user_message" and stop == "cancelled":
+            prompt = "Continue the scan from where you were."
+            continue
+        if stop in {"max_tokens", "max_turn_requests"}:
+            # The agent hit its own per-turn cap mid-work; that is not the end of the scan.
+            caps += 1
+            if caps > MAX_TURN_CAP_CONTINUES:
+                raise AcpBackendError(
+                    f"The ACP agent hit its per-turn limit ({stop}) {caps} times without "
+                    "finishing the scan."
+                )
+            prompt = (
+                f"Your previous turn hit its length limit ({stop}). Continue the scan from "
+                "exactly where you were, and call the finish tool when it is done."
+            )
+            continue
+        if stop in {"cancelled", "refusal"}:
+            raise AcpBackendError(f"The ACP agent ended the scan early ({stop}).")
         nudges += 1
         if nudges > MAX_FINISH_NUDGES:
             break

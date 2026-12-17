@@ -1,9 +1,16 @@
-"""A tiny ACP agent for tests: on prompt it calls Strix's MCP tools, then ends its turn."""
+"""A tiny ACP agent for tests: on prompt it calls Strix's MCP tools, then ends its turn.
+
+``FAKE_ACP_MODE`` makes it misbehave: ``stderr_flood`` writes far more to stderr
+than a pipe holds before answering, ``die_on_prompt`` exits mid-turn, and
+``hang_init`` never answers the handshake.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -22,16 +29,29 @@ class FakeAgent(Agent):
         pass
 
     async def initialize(self, protocol_version: int, **kwargs: Any) -> InitializeResponse:  # noqa: ARG002
+        mode = os.environ.get("FAKE_ACP_MODE")
+        if mode == "hang_init":
+            await asyncio.Event().wait()
+        if mode == "stderr_flood":
+            sys.stderr.write("log line from the agent\n" * 20000)
+            sys.stderr.flush()
         return InitializeResponse(protocol_version=PROTOCOL_VERSION)
 
-    async def new_session(  # noqa: ARG002
-        self, cwd: str, mcp_servers: list[Any] | None = None, **kwargs: Any
+    async def new_session(
+        self,
+        cwd: str,  # noqa: ARG002
+        mcp_servers: list[Any] | None = None,
+        **kwargs: Any,
     ) -> NewSessionResponse:
         self._servers = list(mcp_servers or [])
         self.meta = kwargs
         return NewSessionResponse(session_id="s1")
 
     async def prompt(self, prompt: list[Any], session_id: str, **kwargs: Any) -> PromptResponse:  # noqa: ARG002
+        if os.environ.get("FAKE_ACP_MODE") == "die_on_prompt":
+            sys.stderr.write("fatal: model crashed\n")
+            sys.stderr.flush()
+            os._exit(3)
         server = self._servers[0]
         headers = {h.name: h.value for h in server.headers}
         async with (
@@ -58,8 +78,6 @@ class FakeAgent(Agent):
 
 
 if __name__ == "__main__":
-    import sys
-
     agent = FakeAgent()
     agent._out = sys.argv[1]  # type: ignore[attr-defined]
     asyncio.run(run_agent(agent))
