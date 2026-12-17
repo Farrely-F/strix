@@ -369,7 +369,10 @@ async def run_strix_scan(
     supports_images = model_supports_images(resolved_model)
     if not supports_images:
         logger.info("Leaving out image tools: %s does not accept images", resolved_model)
-    resolved_effort_models = resolve_effort_models(resolved_model, settings)
+    # An ACP run has no sub-agents, so STRIX_EFFORT_LLMS does not apply to it.
+    resolved_effort_models = (
+        resolve_effort_models(resolved_model, settings) if acp_spec is None else []
+    )
     if resolved_effort_models:
         logger.info("Sub-agent effort models, lowest first: %s", resolved_effort_models)
     # One model leaves an agent nothing to choose: every sub-agent runs on it.
@@ -382,7 +385,8 @@ async def run_strix_scan(
     coordinator.action_approvals = ActionApprovalGuard(
         action_approvals if action_approvals is not None else settings.action_approvals,
         event_sink=approval_event_sink,
-        default_model=resolved_model,
+        # An ACP agent is no completion model; the judge needs its own model then.
+        default_model=resolved_model if acp_spec is None else None,
     )
     approval_settings = coordinator.action_approvals.settings
     if approval_settings.enabled and approval_settings.mode == "ask" and not interactive:
@@ -787,6 +791,8 @@ async def run_strix_scan(
                 coordinator=coordinator,
                 root_id=root_id,
                 sandbox_session=bundle["session"],
+                event_sink=event_sink,
+                status_sink=status_sink,
             )
             return None
         result = await run_agent_loop(

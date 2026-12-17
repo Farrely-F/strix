@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import tempfile
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 from acp import PROTOCOL_VERSION, RequestError, spawn_agent_process
@@ -35,7 +37,7 @@ from strix.core.acp_backend.bridge import SERVER_NAME, ToolBridge, bridge_tools
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from acp.schema import PermissionOption, ToolCallUpdate
 
@@ -51,6 +53,9 @@ MAX_FINISH_NUDGES = 3
 
 # How many turns a rejected host-tool request may cut short before the scan is abandoned.
 MAX_DENIED_TURNS = 10
+
+# Root statuses that end an ACP scan early (a TUI stop, or a crash elsewhere).
+_HALTED_STATUSES = frozenset({"stopped", "failed", "crashed"})
 
 # The agent's own host tools are switched off at the adapter; this list is the
 # belt to that braces, in case a future adapter ignores ``tools: []``.
@@ -86,11 +91,97 @@ class AcpBackendError(RuntimeError):
     """The ACP agent could not be started or ended the scan abnormally."""
 
 
+_TOOL_PREFIXES = (f"{SERVER_NAME}: ", f"mcp__{SERVER_NAME}__", f"{SERVER_NAME}_", f"{SERVER_NAME}.")
+
+
+def _tool_name(title: str) -> str:
+    """The tool behind an ACP tool name or title, without the bridge's server prefix.
+
+    Agents spell an MCP tool differently: ``strix: exec_command`` (Claude title),
+    ``mcp__strix__exec_command`` (Claude name), ``strix_exec_command`` (opencode).
+    """
+    for prefix in _TOOL_PREFIXES:
+        if title.startswith(prefix) and len(title) > len(prefix):
+            return title[len(prefix) :]
+    return title
+
+
+def _update_tool_name(update: Any) -> str | None:
+    """The tool name an ACP tool-call update carries, if any."""
+    for field in ("name", "title"):
+        value = getattr(update, field, None)
+        if isinstance(value, str) and value.strip():
+            return _tool_name(value.strip())
+    return None
+
+
+def _inner_strix_call(raw_output: Any) -> tuple[str, dict[str, Any]] | None:
+    """The single bridge tool a wrapper call ran, from opencode's ``rawOutput`` metadata.
+
+    opencode can run MCP tools from an ``execute`` code tool; its result lists the
+    calls made, e.g. ``{"metadata": {"toolCalls": [{"tool": "strix.exec_command",
+    "input": {...}}]}}``. Showing that call is clearer than the wrapper.
+    """
+    meta = raw_output.get("metadata") if isinstance(raw_output, dict) else None
+    calls = meta.get("toolCalls") if isinstance(meta, dict) else None
+    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+        return None
+    tool = calls[0].get("tool")
+    prefix = f"{SERVER_NAME}."
+    if not isinstance(tool, str) or not tool.startswith(prefix) or len(tool) == len(prefix):
+        return None
+    args = calls[0].get("input")
+    return tool[len(prefix) :], args if isinstance(args, dict) else {}
+
+
+def _text_delta_event(text: str) -> Any:
+    data = SimpleNamespace(type="response.output_text.delta", delta=text)
+    return SimpleNamespace(type="raw_response_event", data=data)
+
+
+def _tool_call_event(call_id: str, name: str, args: dict[str, Any]) -> Any:
+    raw = {"call_id": call_id, "name": name, "arguments": json.dumps(args, default=str)}
+    item = SimpleNamespace(type="tool_call_item", raw_item=raw)
+    return SimpleNamespace(type="run_item_stream_event", item=item)
+
+
+def _tool_output_event(call_id: str, name: str, output: Any) -> Any:
+    raw = {"call_id": call_id, "name": name, "output": output}
+    item = SimpleNamespace(type="tool_call_output_item", raw_item=raw, output=output)
+    return SimpleNamespace(type="run_item_stream_event", item=item)
+
+
+def _update_output(update: Any) -> str:
+    """Text of a finished tool call: its content blocks, else its raw output."""
+    parts: list[str] = []
+    for block in getattr(update, "content", None) or []:
+        text = getattr(getattr(block, "content", None), "text", None)
+        if isinstance(text, str):
+            parts.append(text)
+    if parts:
+        return "\n".join(parts)
+    raw_output = getattr(update, "raw_output", None)
+    if isinstance(raw_output, str):
+        return raw_output
+    return json.dumps(raw_output, default=str) if raw_output is not None else ""
+
+
 class _StrixAcpClient:
     """ACP client callbacks: log the agent's work, allow only Strix's tools."""
 
-    def __init__(self, *, root_id: str, tool_names: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        *,
+        root_id: str,
+        tool_names: Sequence[str] = (),
+        event_sink: Callable[[str, Any], None] | None = None,
+        on_activity: Callable[[int, str], None] | None = None,
+    ) -> None:
         self._root_id = root_id
+        self._event_sink = event_sink
+        self._on_activity = on_activity
+        # call id -> (tool name, args, finished), as last shown to the live views.
+        self._calls: dict[str, tuple[str, dict[str, Any], bool]] = {}
         self._allowed = frozenset(tool_names)
         self.denied: list[str] = []
         self._text: list[str] = []
@@ -136,22 +227,73 @@ class _StrixAcpClient:
             and name[len(prefix) :] in self._allowed
         )
 
+    def _emit(self, event: Any) -> None:
+        if self._event_sink is None:
+            return
+        try:
+            self._event_sink(self._root_id, event)
+        except Exception:
+            logger.exception("ACP stream event sink failed")
+
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:  # noqa: ARG002
+        """Log the agent's work and mirror it as the stream events the live views read."""
         kind = getattr(update, "session_update", None)
         if kind == "agent_message_chunk":
             text = getattr(getattr(update, "content", None), "text", None)
             if text:
                 self._text.append(text)
-        elif kind == "tool_call":
-            self._flush()
-            logger.info("[acp:%s] tool %s", self._root_id, getattr(update, "title", ""))
-        elif kind == "tool_call_update" and getattr(update, "status", None) == "failed":
-            logger.info("[acp:%s] tool call %s failed", self._root_id, update.tool_call_id)
+                self._emit(_text_delta_event(text))
+        elif kind in {"tool_call", "tool_call_update"}:
+            self._tool_update(update)
+
+    def _tool_update(self, update: Any) -> None:
+        """Mirror one tool-call start or update as a call event, then its result.
+
+        Agents often send the arguments (and a better name) only in a later
+        update, so the call event is re-sent whenever they change; the live view
+        updates the existing row by call id.
+        """
+        call_id = str(update.tool_call_id)
+        known = self._calls.get(call_id)
+        if known is not None and known[2]:
+            return
+        if known is None:
+            self._flush()  # text before a new call is a finished message
+        name, args = (known[0], known[1]) if known else ("tool", {})
+        name = _update_tool_name(update) or name
+        raw_input = getattr(update, "raw_input", None)
+        if isinstance(raw_input, dict) and raw_input:
+            args = raw_input
+        status = getattr(update, "status", None)
+        finished = status in {"completed", "failed"}
+        if finished:
+            inner = _inner_strix_call(getattr(update, "raw_output", None))
+            if inner is not None:
+                name, args = inner
+        if known is None:
+            logger.info("[acp:%s] tool %s", self._root_id, name)
+            if self._on_activity is not None:
+                self._on_activity(len(self._calls) + 1, name)
+        if known is None or (name, args) != (known[0], known[1]):
+            self._emit(_tool_call_event(call_id, name, args))
+        self._calls[call_id] = (name, args, finished)
+        if finished:
+            output: Any = _update_output(update)
+            if status == "failed":
+                logger.info("[acp:%s] tool call %s (%s) failed", self._root_id, call_id, name)
+                # The live views mark a call failed from a ``success: false`` result.
+                output = {"success": False, "error": output or "failed", "content": output}
+            self._emit(_tool_output_event(call_id, name, output))
 
     def _flush(self) -> None:
         if self._text:
-            logger.info("[acp:%s] %s", self._root_id, "".join(self._text).strip()[:2000])
+            text = "".join(self._text)
+            logger.info("[acp:%s] %s", self._root_id, text.strip()[:2000])
             self._text.clear()
+            # Closes the streamed message so the next text starts a new one.
+            raw = {"content": [{"type": "output_text", "text": text}]}
+            item = SimpleNamespace(type="message_output_item", raw_item=raw)
+            self._emit(SimpleNamespace(type="run_item_stream_event", item=item))
 
     def flush(self) -> None:
         self._flush()
@@ -267,30 +409,55 @@ async def run_acp_root(
     coordinator: AgentCoordinator,
     root_id: str,
     sandbox_session: Any,
+    event_sink: Callable[[str, Any], None] | None = None,
+    status_sink: Callable[[str], None] | None = None,
 ) -> None:
-    """Run the root agent on ``spec`` until it finishes the scan."""
-    if spec.name != "claude" and os.environ.get(UNSANDBOXED_ENV) != "1":
+    """Run the root agent on ``spec`` until it finishes the scan.
+
+    ``event_sink`` receives SDK-shaped stream events (text, tool calls, tool
+    results) so the TUI shows the agent's work as it does for a normal run.
+    ``status_sink`` receives short phase lines for the command-line status panel,
+    which otherwise waits for an LLM response that an ACP run never records.
+    """
+    if not spec.isolated and os.environ.get(UNSANDBOXED_ENV) != "1":
+        what = f"acp/{spec.name}" if spec.name != "claude" else "A custom STRIX_ACP_COMMAND agent"
         raise AcpBackendError(
-            f"acp/{spec.name} keeps its own built-in shell and file tools, which run on this "
+            f"{what} keeps its own built-in shell and file tools, which run on this "
             "host rather than in the Strix sandbox and cannot be switched off over ACP. "
-            f"Only acp/claude is isolated. To run {spec.name} anyway, accepting that it can "
-            f"read and change files on this machine, set {UNSANDBOXED_ENV}=1."
+            "Only acp/claude (with its default adapter) is isolated. To run it anyway, "
+            f"accepting that it can read and change files on this machine, set {UNSANDBOXED_ENV}=1."
         )
+
+    def report(phase: str) -> None:
+        if status_sink is not None:
+            with contextlib.suppress(Exception):
+                status_sink(phase)
+
+    def on_activity(count: int, tool: str) -> None:
+        plural = "s" if count != 1 else ""
+        report(f"{spec.name} agent at work: {count} tool call{plural}, latest {tool}")
+
     bridge = ToolBridge(
         tools=bridge_tools(agent_tools), context=context, sandbox_session=sandbox_session
     )
-    url = await bridge.start()
-    client = _StrixAcpClient(root_id=root_id, tool_names=bridge.tool_names)
+    client = _StrixAcpClient(
+        root_id=root_id,
+        tool_names=bridge.tool_names,
+        event_sink=event_sink,
+        on_activity=on_activity,
+    )
     quiet = _IgnoreUnhandledNotifications()
     logging.getLogger("acp.connection").addFilter(quiet)
     env = {**os.environ, **dict(spec.env)}
     try:
+        url = await bridge.start()
         with tempfile.TemporaryDirectory(prefix="strix-acp-") as cwd:
             logger.info("Starting ACP agent %s: %s", spec.name, " ".join(spec.command))
+            report(f"Starting the {spec.name} ACP agent")
             try:
                 ctx = spawn_agent_process(cast("Any", client), *spec.command, env=env, cwd=cwd)
-                conn, _proc = await ctx.__aenter__()
-            except (OSError, FileNotFoundError) as exc:
+                conn, proc = await ctx.__aenter__()
+            except OSError as exc:
                 raise AcpBackendError(f"Could not start ACP agent {spec.name}: {exc}") from exc
             try:
                 await _drive(
@@ -304,13 +471,44 @@ async def run_acp_root(
                     cwd=cwd,
                     coordinator=coordinator,
                     root_id=root_id,
+                    report=report,
                 )
             finally:
                 with contextlib.suppress(Exception, asyncio.CancelledError):
                     await ctx.__aexit__(None, None, None)
+                # A second Ctrl-C can cut the graceful shutdown short; never leave
+                # the agent running behind the scan.
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
     finally:
         logging.getLogger("acp.connection").removeFilter(quiet)
         await bridge.stop()
+
+
+async def _prompt_turn(conn: Any, session_id: str, prompt: str, halted: Callable[[], bool]) -> Any:
+    """Run one prompt turn, cancelling it as soon as ``halted()`` turns true.
+
+    The agent runs a whole turn on its own; a stop from the TUI (or the budget)
+    must still end it promptly rather than when the turn happens to finish.
+    """
+
+    async def cancel_when_halted() -> None:
+        while not halted():
+            await asyncio.sleep(1)
+        logger.info("Root agent was stopped; cancelling the ACP turn")
+        with contextlib.suppress(Exception):
+            await conn.cancel(session_id=session_id)
+
+    watcher = asyncio.create_task(cancel_when_halted())
+    try:
+        return await conn.prompt(
+            session_id=session_id, prompt=[TextContentBlock(type="text", text=prompt)]
+        )
+    finally:
+        watcher.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watcher
 
 
 async def _drive(
@@ -325,6 +523,7 @@ async def _drive(
     cwd: str,
     coordinator: AgentCoordinator,
     root_id: str,
+    report: Callable[[str], None] = lambda _phase: None,
 ) -> None:
     init = await conn.initialize(
         protocol_version=PROTOCOL_VERSION,
@@ -364,18 +563,23 @@ async def _drive(
         logger.info("ACP agent %s model set to %s", spec.name, value)
 
     prompt = _first_prompt(spec, instructions, task)
+    report(f"Waiting for the {spec.name} agent to start working")
     nudges = denials = 0
+
+    def halted() -> bool:
+        return bool(coordinator.budget_stopped) or (
+            coordinator.statuses.get(root_id) in _HALTED_STATUSES
+        )
+
     while True:
-        if coordinator.budget_stopped:
+        if halted():
             await conn.cancel(session_id=session_id)
             return
         client.denied.clear()
-        response = await conn.prompt(
-            session_id=session_id, prompt=[TextContentBlock(type="text", text=prompt)]
-        )
+        response = await _prompt_turn(conn, session_id, prompt, halted)
         client.flush()
         logger.info("ACP turn ended: %s", response.stop_reason)
-        if coordinator.statuses.get(root_id) == "completed":
+        if coordinator.statuses.get(root_id) == "completed" or halted():
             return
         if client.denied and response.stop_reason == "cancelled":
             # Some agents (opencode) end the whole turn when a permission is

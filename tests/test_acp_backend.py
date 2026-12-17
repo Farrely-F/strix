@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -10,13 +11,23 @@ from typing import Any
 
 import httpx
 import pytest
-from acp.schema import PermissionOption, ToolCallUpdate
+from acp.schema import (
+    AgentMessageChunk,
+    ContentToolCallContent,
+    PermissionOption,
+    TextContentBlock,
+    ToolCallProgress,
+    ToolCallStart,
+    ToolCallUpdate,
+)
 from agents.tool import FunctionTool
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
 from strix.config import acp as acp_config
 from strix.config import codex
+from strix.config.settings import ActionApprovalSettings
+from strix.core import action_approvals
 from strix.core.acp_backend.bridge import ToolBridge, bridge_tools
 from strix.core.acp_backend.runner import (
     AcpBackendError,
@@ -26,6 +37,8 @@ from strix.core.acp_backend.runner import (
     run_acp_root,
 )
 from strix.interface import utils
+from strix.interface.tui.live_view import TuiLiveView
+from strix.report import dedupe
 
 
 FAKE_AGENT = Path(__file__).with_name("acp_fake_agent.py")
@@ -126,7 +139,10 @@ async def test_run_acp_root_drives_agent_until_finish(tmp_path: Path) -> None:
     context = {"agent_id": "root", "coordinator": coordinator}
     out = tmp_path / "report.json"
     spec = acp_config.AcpAgentSpec(
-        name="claude", command=(sys.executable, str(FAKE_AGENT), str(out)), model="sonnet"
+        name="claude",
+        command=(sys.executable, str(FAKE_AGENT), str(out)),
+        model="sonnet",
+        isolated=True,
     )
     await run_acp_root(
         spec=spec,
@@ -296,3 +312,169 @@ async def test_denied_host_tool_continues_the_scan_instead_of_aborting() -> None
 async def test_endless_host_tool_attempts_abort_the_scan() -> None:
     with pytest.raises(AcpBackendError, match="kept trying"):
         await _drive_fake(deny_turns=999)
+
+
+def _text(text: str) -> ContentToolCallContent:
+    return ContentToolCallContent(type="content", content=TextContentBlock(type="text", text=text))
+
+
+async def test_session_updates_populate_the_tui_live_view() -> None:
+    view = TuiLiveView()
+    activity: list[tuple[int, str]] = []
+    client = _StrixAcpClient(
+        root_id="root",
+        tool_names=["exec_command"],
+        event_sink=view.ingest_sdk_event,
+        on_activity=lambda count, tool: activity.append((count, tool)),
+    )
+
+    async def send(update: Any) -> None:
+        await client.session_update("s", update)
+
+    await send(AgentMessageChunk(content=TextContentBlock(type="text", text="Looking ")))
+    await send(AgentMessageChunk(content=TextContentBlock(type="text", text="around.")))
+    # Claude: the title names the bridge tool; the arguments arrive in a later update.
+    await send(ToolCallStart(tool_call_id="c1", title="strix: exec_command", status="pending"))
+    await send(ToolCallProgress(tool_call_id="c1", status="in_progress", raw_input={"cmd": "id"}))
+    tool = view.events[-1]["data"]
+    assert (tool["tool_name"], tool["args"], tool["status"]) == (
+        "exec_command",
+        {"cmd": "id"},
+        "running",
+    )
+    await send(
+        ToolCallProgress(
+            tool_call_id="c1", status="completed", content=[_text("uid=0\n[exit code 0]")]
+        )
+    )
+    # opencode: an ``execute`` code tool that ran one bridge tool, and a failed host tool.
+    await send(ToolCallStart(tool_call_id="c2", title="execute", status="pending", raw_input={}))
+    await send(
+        ToolCallProgress(
+            tool_call_id="c2",
+            status="in_progress",
+            title="execute",
+            raw_input={"code": "return await tools.strix.exec_command({ cmd: 'ls' });"},
+        )
+    )
+    assert view.events[-1]["data"]["args"] == {
+        "code": "return await tools.strix.exec_command({ cmd: 'ls' });"
+    }
+    await send(
+        ToolCallProgress(
+            tool_call_id="c2",
+            status="completed",
+            content=[_text("a\n[exit code 0]")],
+            raw_output={
+                "metadata": {"toolCalls": [{"tool": "strix.exec_command", "input": {"cmd": "ls"}}]}
+            },
+        )
+    )
+    await send(
+        ToolCallStart(
+            tool_call_id="c3", title="bash", status="pending", raw_input={"command": "ls /"}
+        )
+    )
+    await send(ToolCallProgress(tool_call_id="c3", status="failed", content=[_text("denied")]))
+    # A late update for a finished call changes nothing.
+    await send(ToolCallProgress(tool_call_id="c3", status="in_progress", raw_input={"x": 1}))
+    await send(AgentMessageChunk(content=TextContentBlock(type="text", text="Done.")))
+    client.flush()
+
+    shown = [
+        (e["type"], e["data"].get("content") or e["data"].get("tool_name"), e["data"].get("status"))
+        for e in view.events
+    ]
+    assert shown == [
+        ("chat", "Looking around.", None),
+        ("tool", "exec_command", "completed"),
+        ("tool", "exec_command", "completed"),
+        ("tool", "bash", "failed"),
+        ("chat", "Done.", None),
+    ]
+    first, second, failed = (view.events[i]["data"] for i in (1, 2, 3))
+    assert first["result"] == "uid=0\n[exit code 0]"
+    assert second["args"] == {"cmd": "ls"}
+    assert failed["args"] == {"command": "ls /"}
+    assert failed["result"]["error"] == "denied"
+    assert all(not e["data"].get("metadata", {}).get("streaming") for e in view.events)
+    assert activity == [(1, "exec_command"), (2, "execute"), (3, "bash")]
+
+
+async def test_custom_command_is_not_trusted_as_isolated_claude(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("STRIX_ACP_ALLOW_HOST_TOOLS", raising=False)
+    monkeypatch.setenv("STRIX_ACP_COMMAND", "some-agent --acp")
+    spec = acp_config.resolve_agent("acp/claude")
+    assert not spec.isolated
+    with pytest.raises(AcpBackendError, match="STRIX_ACP_ALLOW_HOST_TOOLS"):
+        await run_acp_root(
+            spec=spec,
+            instructions="",
+            task="",
+            agent_tools=[],
+            context={},
+            coordinator=SimpleNamespace(),  # type: ignore[arg-type]
+            root_id="r",
+            sandbox_session=None,
+        )
+
+
+async def test_stopping_the_root_cancels_the_running_turn() -> None:
+    coordinator = SimpleNamespace(statuses={"root": "running"}, budget_stopped=False)
+    client = _StrixAcpClient(root_id="root", tool_names=["exec_command"])
+    cancelled = asyncio.Event()
+
+    class _Conn(_FakeConn):
+        async def prompt(self, *, session_id: str, prompt: list[Any]) -> Any:  # noqa: ARG002
+            self.prompts.append(prompt[0].text)
+            coordinator.statuses["root"] = "stopped"  # e.g. Esc in the TUI mid-turn
+            await asyncio.wait_for(cancelled.wait(), timeout=5)
+            return SimpleNamespace(stop_reason="cancelled")
+
+        async def cancel(self, **_kw: Any) -> None:
+            cancelled.set()
+
+    conn = _Conn(client, coordinator, 0)
+    await _drive(
+        conn,
+        client,
+        spec=acp_config.AcpAgentSpec(name="opencode", command=("x",)),
+        instructions="",
+        task="scan",
+        bridge_url="http://127.0.0.1:1/mcp/",
+        bridge_token="t",  # noqa: S106
+        cwd="/tmp",  # noqa: S108
+        coordinator=coordinator,  # type: ignore[arg-type]
+        root_id="root",
+    )
+    assert cancelled.is_set()
+    assert len(conn.prompts) == 1
+
+
+async def test_acp_model_is_never_used_for_dedupe(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = SimpleNamespace(
+        dedupe=SimpleNamespace(model=None), llm=SimpleNamespace(model="acp/opencode/x")
+    )
+    monkeypatch.setattr(dedupe, "load_settings", lambda: settings)
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("an acp/ model reached the provider")
+
+    monkeypatch.setattr(dedupe, "resolve_dedupe_model", boom)
+    result = await dedupe.check_duplicate({"title": "a"}, [{"id": "1", "title": "b"}])
+    assert result["is_duplicate"] is False
+    assert "acp/" in result["reason"]
+
+
+async def test_acp_model_is_never_used_as_the_approval_judge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = SimpleNamespace(llm=SimpleNamespace(model="acp/claude"))
+    monkeypatch.setattr(action_approvals, "load_settings", lambda: settings)
+    judge = action_approvals.LlmJudge(ActionApprovalSettings(), default_model="acp/claude")
+    with pytest.raises(ValueError, match="STRIX_ACTION_APPROVAL_MODEL") as caught:
+        await judge.evaluate({"tool": "exec_command", "arguments": {"cmd": "id"}})
+    # Not retried: there is no model to come back.
+    assert action_approvals._permanent_judge_error(caught.value)

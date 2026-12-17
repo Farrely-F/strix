@@ -28,6 +28,7 @@ from litellm.exceptions import BadRequestError
 from openai.types.responses import ResponseOutputMessage
 
 from strix.config import load_settings
+from strix.config.acp import is_acp_model
 from strix.config.models import DEFAULT_MODEL_RETRY, StrixProvider, configure_sdk_model_defaults
 from strix.core.action_approval_files import command_files
 from strix.core.inputs import make_model_settings
@@ -139,8 +140,14 @@ def _judge_error_status_code(exc: Exception) -> int | None:
     return code if isinstance(code, int) else None
 
 
+class _NoJudgeModelError(ValueError):
+    """No model the judge can call; retrying cannot help."""
+
+
 def _permanent_judge_error(exc: Exception) -> bool:
-    return isinstance(exc, BadRequestError) or _judge_error_status_code(exc) in (400, 413)
+    return isinstance(exc, BadRequestError | _NoJudgeModelError) or _judge_error_status_code(
+        exc
+    ) in (400, 413)
 
 
 class _JudgeModelError(Exception):
@@ -163,8 +170,12 @@ class LlmJudge:
         settings = load_settings()
         approval_model = (self.settings.model or "").strip()
         model_name = approval_model or (self.default_model or settings.llm.model or "").strip()
-        if not model_name:
-            raise ValueError("Action approvals require an LLM model")
+        if not model_name or is_acp_model(model_name):
+            # An acp/ agent is not a completion model; it must never reach the provider.
+            raise _NoJudgeModelError(
+                "Action approvals require an LLM model; with an acp/ STRIX_LLM set "
+                "STRIX_ACTION_APPROVAL_MODEL"
+            )
         configure_sdk_model_defaults(settings)
         api_key = (self.settings.api_key or "").strip()
         api_base = (self.settings.api_base or "").strip()

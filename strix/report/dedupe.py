@@ -12,6 +12,7 @@ from agents.models.interface import ModelTracing
 from openai.types.responses import ResponseOutputMessage
 
 from strix.config import load_settings
+from strix.config.acp import is_acp_model
 from strix.config.models import (
     StrixProvider,
     configure_sdk_model_defaults,
@@ -365,12 +366,17 @@ async def check_duplicate(
         settings = load_settings()
         dedupe = settings.dedupe
         model_name = (dedupe.model or "").strip() or settings.llm.model
-        if not model_name:
+        # An acp/ agent is not a completion model; never send it to the provider.
+        if not model_name or is_acp_model(model_name):
             return {
                 "is_duplicate": False,
                 "duplicate_id": "",
                 "confidence": 0.0,
-                "reason": "No LLM model configured; skipping dedupe check",
+                "reason": (
+                    "STRIX_LLM is an acp/ agent; set STRIX_DEDUPE_MODEL for dedupe checks"
+                    if model_name
+                    else "No LLM model configured; skipping dedupe check"
+                ),
             }
 
         candidate_cleaned = _prepare_report_for_comparison(candidate)

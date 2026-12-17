@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 import mcp.types as mcp_types
 import uvicorn
 from agents import FunctionTool
+from agents.sandbox.errors import ExecTimeoutError
 from agents.tool_context import ToolContext
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -189,7 +190,7 @@ class ToolBridge:
             script = f"cd {shlex.quote(workdir)} && {cmd}"
         try:
             result = await self._sandbox.exec("bash", "-lc", script, timeout=timeout_s, shell=False)
-        except TimeoutError:
+        except (TimeoutError, ExecTimeoutError):
             return f"Command timed out after {int(timeout_s)}s."
         out = result.stdout.decode("utf-8", errors="replace")
         err = result.stderr.decode("utf-8", errors="replace")

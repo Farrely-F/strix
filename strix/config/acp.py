@@ -29,6 +29,10 @@ class AcpAgentSpec:
     command: tuple[str, ...]
     env: tuple[tuple[str, str], ...] = ()
     model: str | None = None
+    # True only for the official Claude adapter launched by Strix itself, whose
+    # built-in host tools Strix switches off. A custom STRIX_ACP_COMMAND may be
+    # any agent, so it is never assumed to be isolated.
+    isolated: bool = False
 
 
 class AcpConfigError(ValueError):
@@ -90,7 +94,7 @@ def resolve_agent(model_name: str) -> AcpAgentSpec:
         return AcpAgentSpec(agent, tuple(shlex.split(override)), override_env, model)
     if agent == "claude":
         command, env = _claude_command()
-        return AcpAgentSpec(agent, command, env, model)
+        return AcpAgentSpec(agent, command, env, model, isolated=True)
     if agent == "opencode":
         command = _binary_command(
             "opencode", "acp", hint="Install opencode (https://opencode.ai) to use acp/opencode."

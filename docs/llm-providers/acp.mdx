@@ -23,6 +23,8 @@ An ACP agent runs its own loop, so Strix cannot use it as a plain model. Strix l
 
 The scan ends when the agent calls the finish tool. Shell commands go through the same action-approval check as on the normal path.
 
+The TUI shows the agent's messages and tool calls as they happen, and stopping the root agent cancels the agent's current turn. The `-n` status panel shows how many tool calls the agent has made.
+
 ## Agents
 
 | Model | Launches | Needs |
@@ -45,7 +47,7 @@ export STRIX_LLM="acp/opencode/opencode-go/deepseek-v4-pro"
 
 With no model, the agent uses its own default.
 
-Set `STRIX_ACP_COMMAND` to launch a different ACP agent command.
+Set `STRIX_ACP_COMMAND` to launch a different ACP agent command. Strix cannot tell what a custom command runs, so it needs `STRIX_ACP_ALLOW_HOST_TOOLS=1` too, even with `acp/claude`.
 
 ### Claude Code
 
@@ -71,3 +73,4 @@ This backend currently runs the root agent only:
 - no LLM cost or token tracking, and `--max-budget` does not apply
 - no context compaction by Strix; the agent manages its own context
 - tool output is text only (images are omitted)
+- report deduplication and the action-approval judge need a regular model: set `STRIX_DEDUPE_MODEL` and `STRIX_ACTION_APPROVAL_MODEL` (with their keys) to use them. Without them, dedupe is skipped and, with approvals on, every checked command is treated as risky
