@@ -41,13 +41,14 @@ import { SIGNUP_URL, DEMO_URL, ctaUrl, trackCta } from "@/lib/cta";
 import { runTitle } from "@/lib/target-utils";
 import Sidebar from "@/components/Sidebar";
 import PastRunsView from "@/components/PastRunsView";
+import ProvidersView from "@/components/ProvidersView";
 import EmailReportView from "@/components/EmailReportView";
 import { RunDetails } from "@/components/RunDetails";
 import { TrustToast } from "@/components/TrustToast";
 import FeedbackView from "@/components/FeedbackView";
 import { ProInlineCta } from "@/components/ProCta";
 
-export type View = "overview" | "issues" | "agents" | "history" | "email" | "feedback";
+export type View = "overview" | "issues" | "agents" | "history" | "email" | "feedback" | "providers";
 
 const TRUST_BANNER =
   "Your findings stay on your machine. They're rendered here locally in your browser and never uploaded or stored by Strix.";
@@ -68,6 +69,8 @@ export default function App() {
   // Whether this viewer can steer a live scan (true only inside the in-TUI
   // launcher that shares the running scan's coordinator + event loop).
   const [canSteer, setCanSteer] = useState(false);
+  // False when the dashboard was opened with no run (settings and history only).
+  const [hasRun, setHasRun] = useState<boolean | null>(null);
 
   const refreshAuth = useCallback(async () => {
     try {
@@ -90,7 +93,11 @@ export default function App() {
     void refreshRuns();
     // Capabilities never change over a session, so fetch once on mount.
     fetchCapabilities()
-      .then((caps) => setCanSteer(caps.can_steer))
+      .then((caps) => {
+        setCanSteer(caps.can_steer);
+        setHasRun(caps.has_run);
+        if (!caps.has_run) setView("providers");
+      })
       .catch(() => {
         /* absence of steering is the safe default */
       });
@@ -104,6 +111,8 @@ export default function App() {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     finishedRef.current = false;
+    // No run yet: wait for capabilities, and do not poll when there is none to load.
+    if (hasRun === null || (hasRun === false && activeRun === null)) return;
 
     const schedule = () => {
       timer = setTimeout(tick, POLL_MS);
@@ -162,7 +171,7 @@ export default function App() {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [activeRun]);
+  }, [activeRun, hasRun]);
 
   const counts = useMemo(
     () => (run ? severityCounts(run.vulnerabilities) : null),
@@ -304,7 +313,7 @@ export default function App() {
             </a>
             {run && <LiveIndicator finished={run.finished} />}
             <div className="ml-auto flex items-center gap-3">
-              {verified && runs && !runs.locked && runs.runs.length > 0 && (
+              {runs && !runs.locked && runs.runs.length > 0 && (
                 <RunSwitcher
                   runs={runs}
                   activeRun={activeRun}
@@ -327,7 +336,7 @@ export default function App() {
         </div>
 
         <div className="max-w-[88rem] mx-auto px-3 sm:px-6 py-8 sm:py-12 space-y-6">
-          {error && !run && view !== "history" && view !== "email" && (
+          {error && !run && view !== "history" && view !== "email" && view !== "providers" && (
             <div className="rounded-lg px-4 py-3 flex gap-3 items-start border border-red-500/30 bg-red-500/5">
               <AlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5 text-red-400" aria-hidden="true" />
               <p className="text-sm text-red-300">{error}</p>
@@ -357,6 +366,8 @@ export default function App() {
               defaultEmail={auth?.email ?? null}
               onExit={(dest) => setView(dest)}
             />
+          ) : view === "providers" ? (
+            <ProvidersView />
           ) : view === "history" ? (
             <div className="space-y-4">
               <div className="flex items-center gap-2">
@@ -369,6 +380,13 @@ export default function App() {
                 onSelectRun={selectRun}
                 onVerified={() => void onPastRunsVerified()}
               />
+            </div>
+          ) : hasRun === false && activeRun === null ? (
+            <div className="rounded-xl border border-[#222] bg-[rgba(255,255,255,0.02)] p-10 text-center">
+              <p className="text-sm text-[#888]">
+                No scan has run yet. Set up a provider, then start one with{" "}
+                <code className="font-mono text-[#aaa]">strix --target ./app-directory</code>.
+              </p>
             </div>
           ) : !run && !error ? (
             <div className="rounded-xl border border-[#222] bg-[rgba(255,255,255,0.02)] p-10 text-center">

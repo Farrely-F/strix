@@ -31,13 +31,13 @@ logger = logging.getLogger(__name__)
 def run_view(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
         prog="strix view",
-        description="Open a local web view of a Strix run (live or finished).",
+        description="Open the local Strix dashboard (runs, providers; works with no runs).",
     )
     parser.add_argument(
         "run",
         nargs="?",
         default=None,
-        help=f"Run name under ./{RUNS_DIR_NAME} (defaults to the most recent run).",
+        help=f"Run name under ./{RUNS_DIR_NAME} (defaults to the most recent run, if any).",
     )
     parser.add_argument(
         "--port",
@@ -70,6 +70,7 @@ def run_view(argv: list[str]) -> None:
 
     httpd, url, token = serve(
         run_dir,
+        base_dir=runs_base_dir(),
         host=args.host,
         port=args.port,
         open_browser=not args.no_open,
@@ -79,17 +80,20 @@ def run_view(argv: list[str]) -> None:
     # the operator -- can open or share an authorized link.
     open_url = authorized_url(url, token)
 
-    run_name = run_dir.name
-    summary = read_run_summary(run_dir)
+    summary: dict[str, object] = (
+        dict(read_run_summary(run_dir)) if run_dir is not None else {"finished": True}
+    )
     live = not summary.get("finished", False)
 
     from strix.telemetry import posthog
 
     posthog.viewer_opened(source="cli", live=live)
 
-    state_label = _state_label(summary)
     console.print()
-    console.print(f"Serving [bold white]{run_name}[/] ({state_label}) at:")
+    if run_dir is None:
+        console.print("Serving the Strix dashboard (no runs yet) at:")
+    else:
+        console.print(f"Serving [bold white]{run_dir.name}[/] ({_state_label(summary)}) at:")
     # Print the URL alone on its own line with soft_wrap so Rich never inserts a
     # wrap into the (long, tokened) link -- that keeps it selectable/copyable.
     console.print(f"  [#60a5fa]{open_url}[/]", soft_wrap=True)
@@ -119,17 +123,15 @@ def _state_label(summary: dict[str, object]) -> str:
     return "[#22c55e]finished[/]"
 
 
-def _resolve_run_dir(run: str | None, console: Console) -> Path:
+def _resolve_run_dir(run: str | None, console: Console) -> Path | None:
     if run:
         run_dir = run_dir_for(run)
         if not run_record_path(run_dir).is_file():
             _fail_no_run(console, requested=run)
         return run_dir
 
-    latest = latest_run_dir()
-    if latest is None:
-        _fail_no_run(console, requested=None)
-    return latest
+    # No run is fine: the dashboard still opens for provider setup and history.
+    return latest_run_dir()
 
 
 def _fail_no_run(console: Console, *, requested: str | None) -> NoReturn:

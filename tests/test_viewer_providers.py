@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from strix.config import loader
+from strix.interface.viewer import providers
+from strix.interface.viewer.server import serve
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+LLM_ENV = (
+    "STRIX_LLM",
+    "LLM_API_KEY",
+    "OPENAI_API_KEY",
+    "LLM_API_BASE",
+    "OPENAI_API_BASE",
+    "OPENAI_BASE_URL",
+    "LITELLM_BASE_URL",
+    "OLLAMA_API_BASE",
+    "STRIX_API_TYPE",
+    "STRIX_FORCE_API",
+    "STRIX_REASONING_EFFORT",
+    "STRIX_EFFORT_LLMS",
+)
+
+
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    for name in LLM_ENV:
+        monkeypatch.delenv(name, raising=False)
+    path = tmp_path / "cli-config.json"
+    monkeypatch.setattr(loader, "_override", path)
+    monkeypatch.setattr(loader, "_cached", None)
+    return path
+
+
+def _saved(path: Path) -> dict[str, Any]:
+    return dict(json.loads(path.read_text())["env"])
+
+
+def test_save_writes_connection_and_never_returns_the_key(isolated_config: Path) -> None:
+    cfg = providers.save_config(
+        {"model": "openrouter/z-ai/glm-5.3", "api_key": "sk-secret", "reasoning_effort": "low"}
+    )
+    assert _saved(isolated_config)["LLM_API_KEY"] == "sk-secret"
+    assert _saved(isolated_config)["STRIX_LLM"] == "openrouter/z-ai/glm-5.3"
+    assert cfg["model"] == "openrouter/z-ai/glm-5.3"
+    assert cfg["api_key_set"] is True
+    assert "sk-secret" not in json.dumps(cfg)
+    assert isolated_config.stat().st_mode & 0o777 == 0o600
+
+
+def test_blank_key_keeps_the_stored_key_and_empty_string_clears_it(isolated_config: Path) -> None:
+    providers.save_config({"model": "openai/a", "api_key": "sk-1"})
+    providers.save_config({"model": "openai/b"})
+    assert _saved(isolated_config)["LLM_API_KEY"] == "sk-1"
+    assert providers.save_config({"model": "openai/b", "api_key": ""})["api_key_set"] is False
+    assert "LLM_API_KEY" not in _saved(isolated_config)
+
+
+def test_stale_alias_cannot_override_the_new_value(isolated_config: Path) -> None:
+    isolated_config.write_text(json.dumps({"env": {"OPENAI_API_KEY": "old", "STRIX_LLM": "x/y"}}))
+    providers.save_config({"model": "openai/b", "api_key": "new"})
+    env = _saved(isolated_config)
+    assert env["LLM_API_KEY"] == "new"
+    assert "OPENAI_API_KEY" not in env
+
+
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        ({}, "model_required"),
+        ({"model": "a/b", "api_base": "ftp://x"}, "invalid_api_base"),
+        ({"model": "a/b", "api_type": "soap"}, "invalid_api_type"),
+        ({"model": "a/b", "reasoning_effort": "extreme"}, "invalid_reasoning_effort"),
+        ({"model": "a\nb"}, "invalid_value"),
+        ({"model": 5}, "invalid_value"),
+    ],
+)
+def test_save_rejects_bad_input(body: dict[str, Any], error: str, isolated_config: Path) -> None:
+    with pytest.raises(ValueError, match=error):
+        providers.save_config(body)
+    assert not isolated_config.exists()
+
+
+def test_env_override_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STRIX_LLM", "openai/from-env")
+    monkeypatch.setattr(loader, "_cached", None)
+    cfg = providers.read_config()
+    assert "model" in cfg["env_overrides"]
+    assert cfg["model"] == "openai/from-env"
+
+
+def test_connection_test_for_acp_checks_the_agent_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    result = providers.test_connection({"model": "acp/opencode"})
+    assert result["ok"] is False
+    assert "opencode" in result["error"]
+
+
+def test_connection_test_scrubs_the_key_from_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(**kwargs: Any) -> None:
+        raise RuntimeError(f"bad key {kwargs['api_key']}")
+
+    monkeypatch.setattr("litellm.completion", boom)
+    result = providers.test_connection({"model": "openai/x", "api_key": "sk-leaky"})
+    assert result["ok"] is False
+    assert "sk-leaky" not in result["error"]
+
+
+def _bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assets = tmp_path / "bundle"
+    assets.mkdir()
+    (assets / "index.html").write_text("<html></html>")
+    monkeypatch.setattr("strix.interface.viewer.server.bundle_dir", lambda: assets)
+
+
+def _cookie(url: str, token: str) -> str:
+    with urllib.request.urlopen(f"{url}/?token={token}") as resp:  # noqa: S310
+        return str(resp.headers.get("Set-Cookie", "")).split(";", 1)[0]
+
+
+def _call(
+    url: str,
+    *,
+    method: str = "GET",
+    body: Any = None,
+    cookie: str | None = None,
+    header: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    headers = {"Content-Type": "application/json"}
+    if cookie:
+        headers["Cookie"] = cookie
+    if header:
+        headers["X-Strix-Viewer"] = "1"
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)  # noqa: S310
+    try:
+        with urllib.request.urlopen(req) as resp:  # noqa: S310
+            return resp.status, dict(json.loads(resp.read()))
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(json.loads(exc.read() or b"{}"))
+
+
+def test_dashboard_serves_with_no_run_and_guards_provider_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bundle(tmp_path, monkeypatch)
+    httpd, url, token = serve(None, base_dir=tmp_path / "strix_runs", open_browser=False)
+    try:
+        cookie = _cookie(url, token)
+        status, caps = _call(f"{url}/api/capabilities")
+        assert (status, caps["has_run"], caps["can_configure"]) == (200, False, True)
+        assert _call(f"{url}/api/runs", cookie=cookie)[1]["runs"] == []
+        assert _call(f"{url}/api/run", cookie=cookie)[0] == 404
+
+        assert _call(f"{url}/api/providers")[0] == 403
+        status, cfg = _call(f"{url}/api/providers", cookie=cookie)
+        assert status == 200
+        assert cfg["presets"]
+
+        body = {"model": "openai/gpt-x", "api_key": "sk-x"}
+        assert _call(f"{url}/api/providers", method="POST", body=body)[0] == 403
+        assert (
+            _call(f"{url}/api/providers", method="POST", body=body, cookie=cookie, header=False)[0]
+            == 403
+        )
+        status, saved = _call(f"{url}/api/providers", method="POST", body=body, cookie=cookie)
+        assert (status, saved["api_key_set"]) == (200, True)
+        status, err = _call(f"{url}/api/providers", method="POST", body={}, cookie=cookie)
+        assert (status, err["error"]) == (400, "model_required")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

@@ -6,6 +6,7 @@ description: "Browse a run in a local dashboard with strix view"
 Every scan writes its results to disk as it runs. `strix view` serves those files in a local dashboard, for a live run or a finished one.
 
 ```bash
+strix ui                                      # open the dashboard, even with no runs yet
 strix view                                    # the most recent run
 strix view my-run-name                        # a specific run under ./strix_runs
 strix view --host 0.0.0.0 --port 8080 --no-open
@@ -37,7 +38,10 @@ The UI ships prebuilt with Strix, so there is no extra install and no JavaScript
 - **Vulnerabilities** — each validated finding with its severity, details, and reproduction steps.
 - **Agent graph** — a live map of the multi-agent team, and what each agent is doing.
 - **Steering** — send instructions to a live scan to redirect the agents during the run. Steering works only in the dashboard the running scan opens. A standalone `strix view` has no live scan to steer.
-- **History** — browse past runs on this machine and move between them. Verify your email address in the dashboard to unlock the other runs.
+- **History** — browse past runs on this machine and move between them. No account or email verification is needed.
+- **Providers** — set the LLM Strix scans with: a preset (OpenAI, Anthropic, OpenRouter, Vercel AI Gateway, Ollama, a custom OpenAI-compatible endpoint, or an `acp/` agent), the model, API base URL, API key and reasoning effort. A **Test connection** button checks the settings before you save them. Settings are saved to `~/.strix/cli-config.json`, the file the CLI reads. API keys are write-only: the dashboard never shows a stored key. An environment variable such as `STRIX_LLM` still overrides the saved value, and the page tells you when it does.
+
+`strix ui` and `strix view` work with no runs, so you can configure a provider before the first scan. Changes to settings require the tokened link printed at startup.
 - **Reports** — generate a shareable report and send it by email. Verify your email address first.
 
 ## Sharing The Link

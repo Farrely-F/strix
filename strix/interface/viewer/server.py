@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from strix.core.paths import run_record_path
-from strix.interface.viewer import auth
+from strix.interface.viewer import auth, providers
 from strix.interface.viewer.transcript import (
     build_run_state,
     primary_target,
@@ -78,11 +78,12 @@ def run_list_entry(run_dir: Path) -> dict[str, Any]:
     }
 
 
-def build_runs_payload(base_dir: Path, *, verified: bool) -> dict[str, Any]:
-    """The /api/runs payload. Gates the run list behind email verification.
+def build_runs_payload(base_dir: Path, *, verified: bool = True) -> dict[str, Any]:
+    """The /api/runs payload.
 
-    The count is always advertised so the UI can tease the history, but the
-    entries only appear once the viewer is verified.
+    Run history is local data, so it needs no account. ``verified`` is False
+    only for a caller that lacks this process's session capability; it then sees
+    the count but no entries.
     """
     run_dirs = _iter_run_dirs(base_dir)
     count = len(run_dirs)
@@ -91,7 +92,9 @@ def build_runs_payload(base_dir: Path, *, verified: bool) -> dict[str, Any]:
     return {"locked": False, "count": count, "runs": [run_list_entry(d) for d in run_dirs]}
 
 
-def resolve_run_dir(base_dir: Path, run_param: str | None, default_run_dir: Path) -> Path | None:
+def resolve_run_dir(
+    base_dir: Path, run_param: str | None, default_run_dir: Path | None
+) -> Path | None:
     """Resolve a ``?run=`` value to a real run directory under ``base_dir``.
 
     Returns ``default_run_dir`` when no run is requested. Rejects traversal and
@@ -117,17 +120,22 @@ SESSION_COOKIE_PREFIX = "strix_viewer_session"
 class _ViewerState:
     def __init__(
         self,
-        run_dir: Path,
+        run_dir: Path | None,
         assets_dir: Path,
         steer_handler: Callable[[str, str], bool] | None = None,
         approval_state: Callable[[], dict[str, Any]] | None = None,
         approval_decide: Callable[[str, bool], bool] | None = None,
+        base_dir: Path | None = None,
     ) -> None:
         self.run_dir = run_dir
         self.assets_dir = assets_dir
         # The strix_runs directory that holds the launched run; used to
         # enumerate and resolve other runs for the history list.
-        self.base_dir = run_dir.parent
+        if base_dir is None:
+            if run_dir is None:
+                raise ValueError("base_dir is required when there is no run")
+            base_dir = run_dir.parent
+        self.base_dir = base_dir
         # Set only when the viewer runs inside a live scan process (the TUI
         # launcher), which can deliver a message to a running agent. Absent for
         # standalone ``strix view`` / finished runs, so steering is unavailable.
@@ -178,7 +186,7 @@ def _make_handler(state: _ViewerState) -> type[BaseHTTPRequestHandler]:
                 logger.exception("viewer request failed: %s", path)
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal error"})
 
-        def do_POST(self) -> None:
+        def do_POST(self) -> None:  # noqa: PLR0912
             path = urlsplit(self.path).path
             try:
                 if path == "/api/event":
@@ -197,6 +205,10 @@ def _make_handler(state: _ViewerState) -> type[BaseHTTPRequestHandler]:
                     self._handle_steer()
                 elif path == "/api/approvals/decide":
                     self._handle_approval_decision()
+                elif path == "/api/providers":
+                    self._handle_providers_save()
+                elif path == "/api/providers/test":
+                    self._handle_providers_test()
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
             except BrokenPipeError:
@@ -246,21 +258,36 @@ def _make_handler(state: _ViewerState) -> type[BaseHTTPRequestHandler]:
             self.send_response(HTTPStatus.NO_CONTENT)
             self.end_headers()
 
-        def _handle_api(self, path: str, query: dict[str, list[str]]) -> None:
+        def _handle_api(  # noqa: PLR0911, PLR0912
+            self, path: str, query: dict[str, list[str]]
+        ) -> None:
             # The cross-run history list (/api/runs) unlocks its entries only for
             # a caller that holds this process's session capability *and* is
             # email verified, so merely reaching an exposed --host port never
             # leaks the run list (the payload still advertises the count as a
             # teaser).
             if path == "/api/runs":
-                unlocked = self._has_session() and auth.is_verified()
+                unlocked = self._has_session()
                 payload = build_runs_payload(state.base_dir, verified=unlocked)
                 self._send_json(HTTPStatus.OK, payload)
                 return
             if path == "/api/capabilities":
                 # Steering is only possible when the viewer shares a live scan's
                 # coordinator + event loop (the TUI launcher wires a handler).
-                self._send_json(HTTPStatus.OK, {"can_steer": state.steer_handler is not None})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "can_steer": state.steer_handler is not None,
+                        "has_run": state.run_dir is not None,
+                        "can_configure": True,
+                    },
+                )
+                return
+            if path == "/api/providers":
+                if not self._has_session():
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
+                    return
+                self._send_json(HTTPStatus.OK, providers.read_config())
                 return
             if path == "/api/auth/status":
                 self._handle_auth_status()
@@ -280,13 +307,6 @@ def _make_handler(state: _ViewerState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
                 return
 
-            # Any run other than the one used to launch the viewer is part of the
-            # email-gated history. The session check above applies to both paths;
-            # verification adds a second gate for historical run data.
-            if run_dir.resolve() != state.run_dir.resolve() and not auth.is_verified():
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unverified"})
-                return
-
             if path == "/api/run":
                 self._send_json(HTTPStatus.OK, read_run_summary(run_dir))
             elif path == "/api/vulnerabilities":
@@ -297,7 +317,8 @@ def _make_handler(state: _ViewerState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, build_run_state(run_dir))
             elif path == "/api/approvals":
                 live = (
-                    run_dir.resolve() == state.run_dir.resolve()
+                    state.run_dir is not None
+                    and run_dir.resolve() == state.run_dir.resolve()
                     and state.approval_state is not None
                     and state.approval_decide is not None
                     and read_run_summary(run_dir).get("status")
@@ -468,6 +489,9 @@ def _make_handler(state: _ViewerState) -> type[BaseHTTPRequestHandler]:
             ):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_decision"})
                 return
+            if state.run_dir is None:
+                self._send_json(HTTPStatus.CONFLICT, {"error": "approvals_unavailable"})
+                return
             if body.get("run") not in (None, state.run_dir.name) or read_run_summary(
                 state.run_dir
             ).get("status") in {"completed", "stopped", "failed", "interrupted"}:
@@ -479,6 +503,29 @@ def _make_handler(state: _ViewerState) -> type[BaseHTTPRequestHandler]:
                 )
                 return
             self._send_json(HTTPStatus.OK, {"ok": True})
+
+        def _config_write_allowed(self) -> bool:
+            """Writes need the session cookie and a header a cross-site form cannot send."""
+            if not self._has_session():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
+                return False
+            if self.headers.get("X-Strix-Viewer") != "1":
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "missing_header"})
+                return False
+            return True
+
+        def _handle_providers_save(self) -> None:
+            if not self._config_write_allowed():
+                return
+            try:
+                self._send_json(HTTPStatus.OK, providers.save_config(self._read_body()))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        def _handle_providers_test(self) -> None:
+            if not self._config_write_allowed():
+                return
+            self._send_json(HTTPStatus.OK, providers.test_connection(self._read_body()))
 
         def _handle_steer(self) -> None:
             if not self._has_session():
@@ -613,8 +660,9 @@ def authorized_url(base_url: str, token: str) -> str:
 
 
 def serve(
-    run_dir: Path,
+    run_dir: Path | None,
     *,
+    base_dir: Path | None = None,
     host: str = "127.0.0.1",
     port: int = 0,
     open_browser: bool = True,
@@ -642,6 +690,7 @@ def serve(
         steer_handler=steer_handler,
         approval_state=approval_state,
         approval_decide=approval_decide,
+        base_dir=base_dir,
     )
     handler = _make_handler(state)
 

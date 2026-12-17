@@ -245,6 +245,8 @@ export async function fetchRuns(): Promise<RunsPayload> {
 
 export interface Capabilities {
   can_steer: boolean;
+  /** False when the dashboard was opened without a run (`strix view` on an empty machine). */
+  has_run: boolean;
 }
 
 export type SteerResult = { ok: true } | { ok: false; error: string };
@@ -252,7 +254,7 @@ export type SteerResult = { ok: true } | { ok: false; error: string };
 /** GET /api/capabilities. can_steer is true only inside a live in-TUI scan. */
 export async function fetchCapabilities(): Promise<Capabilities> {
   const obj = (await getJson("/api/capabilities")) as Partial<Capabilities>;
-  return { can_steer: obj?.can_steer === true };
+  return { can_steer: obj?.can_steer === true, has_run: obj?.has_run !== false };
 }
 
 /** POST /api/agents/steer. Sends a steering instruction to a running agent. */
@@ -313,4 +315,75 @@ export async function sendReport(runName?: string | null): Promise<SendReportRes
     };
   }
   return { ok: false, error: String(data.error ?? "unavailable") };
+}
+
+// --- Providers (local LLM configuration) -------------------------------------
+
+export interface ProviderPreset {
+  id: string;
+  label: string;
+  model: string;
+  api_base: string;
+  needs_key: boolean;
+}
+
+export interface ProviderConfig {
+  model: string;
+  api_base: string;
+  api_type: string;
+  reasoning_effort: string;
+  api_key_set: boolean;
+  env_overrides: string[];
+  config_path: string;
+  presets: ProviderPreset[];
+  reasoning_efforts: string[];
+  api_types: string[];
+}
+
+export interface ProviderInput {
+  model: string;
+  api_base: string;
+  api_type: string;
+  reasoning_effort: string;
+  /** undefined keeps the stored key, "" clears it. */
+  api_key?: string;
+}
+
+export type ProviderTestResult = { ok: true; detail: string } | { ok: false; error: string };
+
+// A header a cross-site form cannot send; the server requires it on writes.
+async function configPost(path: string, body: Record<string, unknown>) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Strix-Viewer": "1" },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  });
+  let data: Record<string, unknown> = {};
+  try {
+    data = (await res.json()) as Record<string, unknown>;
+  } catch {
+    /* empty body */
+  }
+  return { ok: res.ok, data };
+}
+
+export async function fetchProviders(): Promise<ProviderConfig> {
+  return (await getJson("/api/providers")) as ProviderConfig;
+}
+
+export async function saveProviders(
+  input: ProviderInput
+): Promise<{ ok: true; config: ProviderConfig } | { ok: false; error: string }> {
+  const { ok, data } = await configPost("/api/providers", { ...input });
+  if (!ok) return { ok: false, error: String(data.error ?? "save_failed") };
+  return { ok: true, config: data as unknown as ProviderConfig };
+}
+
+export async function testProviders(input: ProviderInput): Promise<ProviderTestResult> {
+  const { ok, data } = await configPost("/api/providers/test", { ...input });
+  if (!ok) return { ok: false, error: String(data.error ?? "test_failed") };
+  return data.ok === true
+    ? { ok: true, detail: String(data.detail ?? "") }
+    : { ok: false, error: String(data.error ?? "failed") };
 }

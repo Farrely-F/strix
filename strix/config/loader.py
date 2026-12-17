@@ -192,3 +192,37 @@ def _read_env_block(path: Path) -> dict[str, Any]:
     if not isinstance(env_block, dict):
         return {}
     return {str(k).upper(): v for k, v in env_block.items()}
+
+
+def config_path() -> Path:
+    """The JSON file settings are read from and saved to."""
+    return _override or _DEFAULT_PATH
+
+
+def read_saved_env() -> dict[str, Any]:
+    """The saved ``env`` block (upper-cased keys), without secrets filtered."""
+    return _read_env_block(config_path())
+
+
+def save_env_values(updates: Mapping[str, Any]) -> None:
+    """Merge ``updates`` into the saved config file (0o600) and drop the cache.
+
+    A key mapped to ``None`` or ``""`` is removed. Aliases of a setting that is
+    being rewritten should be listed by the caller so a stale alias cannot win.
+    """
+    target = config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    env_block = _read_env_block(target)
+    for key, value in updates.items():
+        if value is None or value == "":
+            env_block.pop(key.upper(), None)
+        else:
+            env_block[key.upper()] = value if isinstance(value, str) else json.dumps(value)
+    write_secret_text(target, json.dumps({"env": env_block}, indent=2))
+    global _cached  # noqa: PLW0603
+    _cached = None
+
+
+def llm_field_aliases(name: str) -> list[str]:
+    """Every env-var name that sets the ``LlmSettings`` field ``name``."""
+    return [alias.upper() for alias in _aliases_for(LlmSettings.model_fields[name])]

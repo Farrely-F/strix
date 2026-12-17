@@ -4,6 +4,7 @@ import {
   Bot,
   Users,
   History,
+  KeyRound,
   Mail,
   LogOut,
   ChevronsUpDown,
@@ -254,6 +255,12 @@ export default function Sidebar({
             {mcpConnections.length > 0 && (
               <McpConnectionsPanel connections={mcpConnections} inUse={mcpInUse} />
             )}
+            <NavItem
+              icon={<KeyRound className="h-4 w-4" />}
+              label="Providers"
+              active={view === "providers"}
+              onClick={() => onSelectView("providers")}
+            />
             <NavItem
               icon={<History className="h-4 w-4" />}
               label="Past runs"
