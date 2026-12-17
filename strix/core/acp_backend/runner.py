@@ -881,25 +881,32 @@ async def _drive(  # noqa: PLR0912, PLR0915
             )
             continue
         idles = 0
-        if client.denied and stop == "cancelled":
-            # Some agents (opencode) end the whole turn when a permission is
-            # rejected. The agent tried a host tool; tell it so and carry on.
-            denials += 1
-            if denials > MAX_DENIED_TURNS:
-                raise AcpBackendError(
-                    f"The ACP agent kept trying tools Strix does not allow ({client.denied[0]!r})."
-                )
-            prompt = (
-                f"Your attempt to use `{client.denied[0][:200]}` was denied: that is a tool of "
-                "your own host, which is not available in this scan. Do not use your own "
-                "shell, file, web or subagent/task tools; do the work yourself through the "
-                f"`{SERVER_NAME}` MCP tools. `exec_command` runs commands in the pentest "
-                "sandbox, where the target sources are under /workspace. "
-                "Continue the scan from where you were."
-            )
-            continue
         if interrupted == "user_message" and stop == "cancelled":
             prompt = "Continue the scan from where you were."
+            continue
+        if stop == "cancelled" and interrupted is None:
+            # Strix did not cancel this turn. Some agents (opencode) end the whole
+            # turn when a tool is denied, whether Strix rejected it or the agent's
+            # own config did; tell the agent so and carry on.
+            denials += 1
+            if denials > MAX_DENIED_TURNS:
+                what = repr(client.denied[0]) if client.denied else "its turns ended early"
+                raise AcpBackendError(
+                    f"The ACP agent kept trying tools Strix does not allow ({what})."
+                )
+            tried = (
+                f"Your attempt to use `{client.denied[0][:200]}` was denied: that is a tool of "
+                "your own host, which is not available in this scan."
+                if client.denied
+                else "Your turn was cut short, probably by a tool that is not available in "
+                "this scan."
+            )
+            prompt = (
+                f"{tried} Do not use your own shell, file, web or subagent/task tools; do the "
+                f"work yourself through the `{SERVER_NAME}` MCP tools. `exec_command` runs "
+                "commands in the pentest sandbox, where the target sources are under "
+                "/workspace. Continue the scan from where you were."
+            )
             continue
         if stop in {"max_tokens", "max_turn_requests"}:
             # The agent hit its own per-turn cap mid-work; that is not the end of the scan.

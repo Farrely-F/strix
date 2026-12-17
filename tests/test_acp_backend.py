@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import sys
@@ -25,6 +26,7 @@ from agents.tool import FunctionTool
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
+import strix.config
 from strix.config import acp as acp_config
 from strix.config import codex
 from strix.config.settings import ActionApprovalSettings
@@ -40,7 +42,7 @@ from strix.core.acp_backend.runner import (
     run_acp_root,
 )
 from strix.core.agents import AgentCoordinator
-from strix.interface import utils
+from strix.interface import cli_args, utils
 from strix.interface.tui.live_view import TuiLiveView
 from strix.report import dedupe
 
@@ -513,6 +515,8 @@ async def test_acp_outcome_lands_on_the_root_status(
     _parents, statuses, _names, errors = await coordinator.graph_snapshot()
     assert statuses["root"] == status
     assert (error in errors.get("root", "")) if error else "root" not in errors
+    # Nothing will read a message to the finished root, so it is refused, not lost.
+    assert not await coordinator.send("root", {"from": "user", "content": "more?"})
 
 
 class _FlakyConn(_FakeConn):
@@ -878,3 +882,35 @@ def test_opencode_host_tools_are_denied_in_its_config(monkeypatch: pytest.Monkey
     # ``execute`` is how opencode runs MCP (Strix) tools; it must stay usable.
     assert "execute" not in denied
     assert "*" not in denied
+
+
+async def test_turn_the_agent_cancels_itself_is_continued() -> None:
+    # opencode ends the turn when its own config denies a tool, without asking Strix.
+    coordinator = SimpleNamespace(statuses={"root": "running"}, budget_stopped=False)
+    client = _StrixAcpClient(root_id="root", tool_names=["exec_command"])
+    conn = _ScriptConn(client, coordinator, ["cancelled"])
+    await _drive_conn(conn, coordinator, client)
+    assert "cut short" in conn.prompts[1]
+    assert coordinator.statuses["root"] == "completed"
+
+
+async def test_endless_self_cancelled_turns_abort_the_scan() -> None:
+    coordinator = SimpleNamespace(statuses={"root": "running"}, budget_stopped=False)
+    client = _StrixAcpClient(root_id="root", tool_names=["exec_command"])
+    with pytest.raises(AcpBackendError, match="turns ended early"):
+        await _drive_conn(_ScriptConn(client, coordinator, ["cancelled"] * 99), coordinator, client)
+
+
+def test_resume_with_an_acp_model_is_refused_before_the_run_is_touched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        strix.config, "load_settings", lambda: SimpleNamespace(llm=SimpleNamespace(model="acp/pi"))
+    )
+
+    def boom(_name: str) -> Path:
+        raise AssertionError("the old run was looked up")
+
+    monkeypatch.setattr(cli_args, "run_dir_for", boom)
+    with pytest.raises(cli_args.ResumeError, match="not supported with acp/ models"):
+        cli_args.load_resume_state(argparse.Namespace(resume="old_run"))

@@ -237,6 +237,9 @@ async def _run_acp_root_tracked(
     """
     from strix.core.acp_backend.runner import run_acp_root
 
+    # Nothing reads the root's mailbox once the ACP run is over, so a message sent
+    # to a finished root must be refused rather than queued and lost.
+    await coordinator.attach_runtime(root_id, resumable=False)
     try:
         await run_acp_root(coordinator=coordinator, root_id=root_id, **kwargs)
     except Exception as exc:

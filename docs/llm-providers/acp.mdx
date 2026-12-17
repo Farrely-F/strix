@@ -23,7 +23,7 @@ An ACP agent runs its own loop, so Strix cannot use it as a plain model. Strix l
 
 The scan ends when the agent calls the finish tool. Shell commands go through the same action-approval check as on the normal path.
 
-The TUI shows the agent's messages and tool calls as they happen, and stopping the root agent cancels the agent's current turn. A message you send to the root agent in the TUI cancels the current turn and is given to the agent as its next prompt. The `-n` status panel shows how many tool calls the agent has made.
+The TUI shows the agent's messages and tool calls as they happen, and stopping the root agent cancels the agent's current turn. A message you send to the root agent in the TUI cancels the current turn and is given to the agent as its next prompt. Once the ACP run has ended, messages to the root are refused. The `-n` status panel shows how many tool calls the agent has made.
 
 ## When the agent misbehaves
 

@@ -497,7 +497,16 @@ def load_resume_state(args: argparse.Namespace) -> None:
     Raises :class:`ResumeError` when the run is missing, unreadable, or its
     recorded workspace is gone.
     """
+    from strix.config import load_settings
+    from strix.config.acp import is_acp_model
     from strix.report.writer import read_run_record
+
+    # Refuse before anything rewrites the old run's run.json (or starts a sandbox).
+    if is_acp_model(load_settings().llm.model):
+        raise ResumeError(
+            f"--resume {args.resume}: --resume is not supported with acp/ models yet. "
+            "Start a new scan instead."
+        )
 
     run_dir = run_dir_for(args.resume)
     state_path = run_dir / "run.json"
