@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 from strix.config.loader import load_settings
 from strix.core.paths import run_record_path
+from strix.utils.secret_files import write_secret_text
 
 
 SCAN_MODES = ("quick", "standard", "deep")
@@ -45,7 +46,9 @@ def validate_target(raw: object) -> str:
         raise ScanError("invalid_target")
     if "://" in target:
         parts = urlsplit(target)
-        if parts.scheme not in {"http", "https"} or not parts.hostname:
+        # Credentials in a URL would show up in the process list; put them in the
+        # instructions instead (those go through a private file).
+        if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username:
             raise ScanError("invalid_target")
         return target
     path = Path(target).expanduser()
@@ -76,6 +79,7 @@ class ScanManager:
         self._before: set[str] = set()
         self._run: str | None = None
         self._stopping = False
+        self._instruction_file: Path | None = None
 
     def _running(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
@@ -98,9 +102,22 @@ class ScanManager:
             self._log_path = self.log_dir / f"scan-{int(time.time())}.log"
             self._log_file = self._log_path.open("wb")
             # ``--opt=value`` keeps a value starting with "-" from being read as an option.
-            argv = [sys.executable, "-c", _ENTRY, "-n", f"--target={target}", f"--scan-mode={mode}"]
+            # -P keeps the working directory (a project the user may not trust) off
+            # the child's import path.
+            argv = [
+                sys.executable,
+                "-P",
+                "-c",
+                _ENTRY,
+                "-n",
+                f"--target={target}",
+                f"--scan-mode={mode}",
+            ]
             if instruction.strip():
-                argv.append(f"--instruction={instruction.strip()}")
+                # Instructions can hold credentials; keep them out of the process list.
+                self._instruction_file = self.log_dir / f"instruction-{int(time.time())}.txt"
+                write_secret_text(self._instruction_file, instruction.strip())
+                argv.append(f"--instruction-file={self._instruction_file}")
             cwd = self.base_dir.parent
             cwd.mkdir(parents=True, exist_ok=True)
             self._before = _run_names(self.base_dir)
@@ -152,6 +169,9 @@ class ScanManager:
         if self._log_file is not None:
             self._log_file.close()
             self._log_file = None
+        if self._instruction_file is not None and not self._running():
+            self._instruction_file.unlink(missing_ok=True)
+            self._instruction_file = None
 
     def _tail(self) -> list[str]:
         if self._log_path is None or not self._log_path.is_file():

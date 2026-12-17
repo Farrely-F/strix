@@ -317,7 +317,8 @@ def test_scan_start_stop_and_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert status["run"] == "run-1"
         joined = " ".join(status["log_tail"])
         assert f"--target={tmp_path.resolve()}" in joined
-        assert "--instruction=-x look" in joined
+        assert "-x look" not in joined  # never on the command line
+        assert "--instruction-file=" in joined
     finally:
         mgr.stop()
         for _ in range(100):
@@ -381,3 +382,30 @@ def test_scan_endpoints_are_guarded_and_loopback_only(
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_scan_child_ignores_the_working_directory_and_cleans_up_instructions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIX_LLM", "openai/x")
+    monkeypatch.setattr(loader, "_cached", None)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "json.py").write_text("raise SystemExit('planted json.py was imported')\n")
+    code = "import json, sys; print('json from', json.__file__, flush=True)"
+    monkeypatch.setattr(scans_mod, "_ENTRY", code)
+    mgr = ScanManager(work / "strix_runs", log_dir=tmp_path / "logs")
+    mgr.start({"target": str(tmp_path), "instruction": "password is hunter2"})
+    for _ in range(100):
+        status = mgr.status()
+        if status["state"] != "running":
+            break
+        time.sleep(0.1)
+    assert status["state"] == "finished", status["log_tail"]
+    assert str(work) not in " ".join(status["log_tail"])
+    assert not list((tmp_path / "logs").glob("instruction-*"))
+
+
+def test_target_url_with_credentials_is_refused() -> None:
+    with pytest.raises(ScanError):
+        validate_target("https://user:pass@example.com/")
