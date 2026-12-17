@@ -166,8 +166,8 @@ def save_config(body: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0912
     # Stored credentials belong to the destination they were saved with. If the
     # provider or base URL changes, drop the stored key (unless a new one is
     # typed) and the stored headers/body, which can carry auth too.
-    saved = load_settings().llm
-    if not _same_destination(model, api_base, saved.model or "", saved.api_base or ""):
+    saved_model, saved_base = _saved_connection()
+    if not _same_destination(model, api_base, saved_model, saved_base):
         if api_key is None:
             for alias in llm_field_aliases("api_key"):
                 updates[alias] = None
@@ -183,11 +183,39 @@ def save_config(body: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0912
     return read_config()
 
 
+def _has_explicit_provider(model: str) -> bool:
+    name = model.strip().lower().removeprefix("litellm/").removeprefix("any-llm/")
+    return "/" in name
+
+
 def _same_destination(model: str, api_base: str, saved_model: str, saved_base: str) -> bool:
-    """True when ``model``/``api_base`` send to the same place the stored key belongs to."""
-    return credentials_route(model) == credentials_route(saved_model) and api_base.rstrip(
-        "/"
-    ) == saved_base.rstrip("/")
+    """True when ``model``/``api_base`` send to the same place the stored key belongs to.
+
+    A bare model name (no ``provider/``) is routed by litellm from the name, so
+    it only counts as the same destination when it is the saved name itself.
+    """
+    if not saved_model or api_base.rstrip("/") != saved_base.rstrip("/"):
+        return False
+    if model.strip() == saved_model.strip():
+        return True
+    return (
+        _has_explicit_provider(model)
+        and _has_explicit_provider(saved_model)
+        and credentials_route(model) == credentials_route(saved_model)
+    )
+
+
+def _saved_connection() -> tuple[str, str]:
+    """Model and API base as recorded in the config file (not env overrides)."""
+    env = read_saved_env()
+
+    def first(name: str) -> str:
+        return next(
+            (str(env[a]) for a in llm_field_aliases(name) if env.get(a)),
+            "",
+        )
+
+    return first("model"), first("api_base")
 
 
 def _scrub(text: str, secrets: list[str]) -> str:

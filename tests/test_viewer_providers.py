@@ -247,3 +247,26 @@ def test_custom_endpoint_never_gets_a_none_key_and_destination_change_drops_head
     )
     providers.save_config({"model": "openai/a", "api_base": "https://b.example/v1"})
     assert "LLM_EXTRA_HEADERS" not in _saved(isolated_config)
+
+
+@pytest.mark.parametrize(
+    "new_model", ["claude-sonnet-5-5", "litellm/claude-sonnet-5-5", "anthropic/x"]
+)
+def test_key_is_dropped_when_the_provider_changes_even_for_bare_names(
+    isolated_config: Path, new_model: str
+) -> None:
+    providers.save_config({"model": "openai/a", "api_key": "sk-1"})
+    providers.save_config({"model": new_model})
+    assert "LLM_API_KEY" not in _saved(isolated_config)
+
+
+def test_destination_check_uses_the_saved_file_not_env_overrides(
+    isolated_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    providers.save_config(
+        {"model": "openai/a", "api_key": "sk-1", "api_base": "https://good.example/v1"}
+    )
+    monkeypatch.setenv("LLM_API_BASE", "https://evil.example/v1")
+    monkeypatch.setattr(loader, "_cached", None)
+    providers.save_config({"model": "openai/a", "api_base": "https://evil.example/v1"})
+    assert "LLM_API_KEY" not in _saved(isolated_config)
