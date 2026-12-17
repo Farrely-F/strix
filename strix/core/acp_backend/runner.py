@@ -49,6 +49,9 @@ UNSANDBOXED_ENV = "STRIX_ACP_ALLOW_HOST_TOOLS"
 # How many times a root that stops without calling the finish tool is told to continue.
 MAX_FINISH_NUDGES = 3
 
+# How many turns a rejected host-tool request may cut short before the scan is abandoned.
+MAX_DENIED_TURNS = 10
+
 # The agent's own host tools are switched off at the adapter; this list is the
 # belt to that braces, in case a future adapter ignores ``tools: []``.
 _HOST_TOOLS = (
@@ -89,6 +92,7 @@ class _StrixAcpClient:
     def __init__(self, *, root_id: str, tool_names: Sequence[str] = ()) -> None:
         self._root_id = root_id
         self._allowed = frozenset(tool_names)
+        self.denied: list[str] = []
         self._text: list[str] = []
 
     def on_connect(self, conn: Any) -> None:  # called by the SDK; nothing to keep
@@ -109,6 +113,7 @@ class _StrixAcpClient:
                             outcome=AllowedOutcome(option_id=option.option_id)
                         )
         logger.warning("ACP agent permission request denied: %s", tool_call.title)
+        self.denied.append(str(tool_call.title or "a tool"))
         for option in options:
             if option.kind.startswith("reject"):
                 return RequestPermissionResponse(outcome=AllowedOutcome(option_id=option.option_id))
@@ -359,10 +364,12 @@ async def _drive(
         logger.info("ACP agent %s model set to %s", spec.name, value)
 
     prompt = _first_prompt(spec, instructions, task)
-    for attempt in range(MAX_FINISH_NUDGES + 1):
+    nudges = denials = 0
+    while True:
         if coordinator.budget_stopped:
             await conn.cancel(session_id=session_id)
             return
+        client.denied.clear()
         response = await conn.prompt(
             session_id=session_id, prompt=[TextContentBlock(type="text", text=prompt)]
         )
@@ -370,9 +377,26 @@ async def _drive(
         logger.info("ACP turn ended: %s", response.stop_reason)
         if coordinator.statuses.get(root_id) == "completed":
             return
+        if client.denied and response.stop_reason == "cancelled":
+            # Some agents (opencode) end the whole turn when a permission is
+            # rejected. The agent tried a host tool; tell it so and carry on.
+            denials += 1
+            if denials > MAX_DENIED_TURNS:
+                raise AcpBackendError(
+                    f"The ACP agent kept trying tools Strix does not allow ({client.denied[0]!r})."
+                )
+            prompt = (
+                f"Your attempt to use `{client.denied[0][:200]}` was denied: that is a tool of "
+                "your own host, which is not available in this scan. Do everything through "
+                f"the `{SERVER_NAME}` MCP tools instead; `exec_command` runs commands in the "
+                "pentest sandbox, where the target sources are under /workspace. "
+                "Continue the scan from where you were."
+            )
+            continue
         if response.stop_reason in {"cancelled", "refusal"}:
             raise AcpBackendError(f"The ACP agent ended the scan early ({response.stop_reason}).")
-        if attempt == MAX_FINISH_NUDGES:
+        nudges += 1
+        if nudges > MAX_FINISH_NUDGES:
             break
         prompt = (
             "You stopped without finishing the scan. Keep working if there is more to test, "

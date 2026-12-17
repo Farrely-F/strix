@@ -20,6 +20,7 @@ from strix.config import codex
 from strix.core.acp_backend.bridge import ToolBridge, bridge_tools
 from strix.core.acp_backend.runner import (
     AcpBackendError,
+    _drive,
     _StrixAcpClient,
     pick_model_value,
     run_acp_root,
@@ -236,3 +237,62 @@ def test_subscription_label_names_the_acp_agent(monkeypatch: pytest.MonkeyPatch)
         utils, "load_settings", lambda: SimpleNamespace(llm=SimpleNamespace(model="chatgpt/gpt-5"))
     )
     assert utils.subscription_label() == "ChatGPT subscription"
+
+
+class _FakeConn:
+    """Stands in for the ACP connection: first turn is cut short by a denied host tool."""
+
+    def __init__(self, client: Any, coordinator: Any, deny_turns: int) -> None:
+        self.client = client
+        self.coordinator = coordinator
+        self.deny_turns = deny_turns
+        self.prompts: list[str] = []
+
+    async def initialize(self, **_kw: Any) -> Any:
+        return SimpleNamespace(agent_info=SimpleNamespace(name="fake"))
+
+    async def new_session(self, **_kw: Any) -> Any:
+        return SimpleNamespace(session_id="s1", model_dump=lambda **_k: {})
+
+    async def prompt(self, *, session_id: str, prompt: list[Any]) -> Any:  # noqa: ARG002
+        self.prompts.append(prompt[0].text)
+        if self.deny_turns > 0:
+            self.deny_turns -= 1
+            self.client.denied.append("ls -la /workspace")
+            return SimpleNamespace(stop_reason="cancelled")
+        self.coordinator.statuses["root"] = "completed"
+        return SimpleNamespace(stop_reason="end_turn")
+
+    async def cancel(self, **_kw: Any) -> None:
+        pass
+
+
+async def _drive_fake(deny_turns: int) -> _FakeConn:
+    coordinator = SimpleNamespace(statuses={"root": "running"}, budget_stopped=False)
+    client = _StrixAcpClient(root_id="root", tool_names=["exec_command"])
+    conn = _FakeConn(client, coordinator, deny_turns)
+    await _drive(
+        conn,
+        client,
+        spec=acp_config.AcpAgentSpec(name="opencode", command=("x",)),
+        instructions="",
+        task="scan",
+        bridge_url="http://127.0.0.1:1/mcp/",
+        bridge_token="t",  # noqa: S106
+        cwd="/tmp",  # noqa: S108
+        coordinator=coordinator,  # type: ignore[arg-type]
+        root_id="root",
+    )
+    return conn
+
+
+async def test_denied_host_tool_continues_the_scan_instead_of_aborting() -> None:
+    conn = await _drive_fake(deny_turns=2)
+    assert len(conn.prompts) == 3
+    assert "was denied" in conn.prompts[1]
+    assert "exec_command" in conn.prompts[1]
+
+
+async def test_endless_host_tool_attempts_abort_the_scan() -> None:
+    with pytest.raises(AcpBackendError, match="kept trying"):
+        await _drive_fake(deny_turns=999)
