@@ -23,7 +23,7 @@ from strix.interface.tui.backend.projection import (
     sanitize_terminal_text,
     terminal_projection,
 )
-from strix.interface.utils import is_subscription_run
+from strix.interface.utils import is_subscription_run, subscription_label
 
 
 if TYPE_CHECKING:
@@ -181,8 +181,10 @@ class TuiController:
         if self.report_state is not None:
             usage = dict(self.report_state.get_total_llm_usage())
         subscription = False
+        label = ""
         with contextlib.suppress(Exception):
             subscription = is_subscription_run(self.report_state)
+            label = subscription_label()
         approvals = self._pending_approvals()
         guard = getattr(self.coordinator, "action_approvals", None)
         state = {
@@ -218,6 +220,7 @@ class TuiController:
             ],
             "usage": terminal_projection(usage, max_string=256, max_items=20),
             "subscription": subscription,
+            "subscription_label": label,
             "connections": [
                 {
                     "name": terminal_projection(entry["name"], max_string=64),

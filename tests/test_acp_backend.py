@@ -24,6 +24,7 @@ from strix.core.acp_backend.runner import (
     pick_model_value,
     run_acp_root,
 )
+from strix.interface import utils
 
 
 FAKE_AGENT = Path(__file__).with_name("acp_fake_agent.py")
@@ -222,3 +223,16 @@ def test_pick_model_value_errors() -> None:
         pick_model_value(_MODEL_OPTS, "/")
     with pytest.raises(AcpBackendError, match="does not offer model selection"):
         pick_model_value([_MODEL_OPTS[0]], "x")
+
+
+def test_subscription_label_names_the_acp_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        utils,
+        "load_settings",
+        lambda: SimpleNamespace(llm=SimpleNamespace(model="acp/claude/sonnet")),
+    )
+    assert utils.subscription_label() == "ACP agent (claude)"
+    monkeypatch.setattr(
+        utils, "load_settings", lambda: SimpleNamespace(llm=SimpleNamespace(model="chatgpt/gpt-5"))
+    )
+    assert utils.subscription_label() == "ChatGPT subscription"
