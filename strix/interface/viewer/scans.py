@@ -48,7 +48,7 @@ def validate_target(raw: object) -> str:
         parts = urlsplit(target)
         # Credentials in a URL would show up in the process list; put them in the
         # instructions instead (those go through a private file).
-        if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username:
+        if parts.scheme not in {"http", "https"} or not parts.hostname or "@" in parts.netloc:
             raise ScanError("invalid_target")
         return target
     path = Path(target).expanduser()

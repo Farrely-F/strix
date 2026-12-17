@@ -407,5 +407,11 @@ def test_scan_child_ignores_the_working_directory_and_cleans_up_instructions(
 
 
 def test_target_url_with_credentials_is_refused() -> None:
-    with pytest.raises(ScanError):
-        validate_target("https://user:pass@example.com/")
+    for url in (
+        "https://user:pass@example.com/",
+        "https://:pass@example.com/",
+        "https://user@example.com/",
+        "https://@example.com/",
+    ):
+        with pytest.raises(ScanError):
+            validate_target(url)
