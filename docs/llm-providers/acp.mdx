@@ -1,0 +1,59 @@
+---
+title: "ACP agents"
+description: "Run Strix on Claude Code, opencode or pi through the Agent Client Protocol"
+---
+
+Instead of an API-key provider, Strix can run a scan on a coding agent you already have installed and signed in to, over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP).
+
+```bash
+export STRIX_LLM="acp/claude"      # Claude Code
+# export STRIX_LLM="acp/opencode"  # opencode
+# export STRIX_LLM="acp/pi"        # pi
+strix -n -t ./ --scan-mode quick
+```
+
+No `LLM_API_KEY` is needed. The agent uses its own login and model settings.
+
+## How it works
+
+An ACP agent runs its own loop, so Strix cannot use it as a plain model. Strix launches the agent as a subprocess and acts as its ACP client. It hands the agent its own tools over a local MCP server bound to `127.0.0.1` and protected by a random bearer token. Those tools are:
+
+- `exec_command`, which runs commands **inside the Strix sandbox** (never on your host)
+- reporting, proxy, notes, todo, coverage, threat model and finish
+
+The scan ends when the agent calls the finish tool. Shell commands go through the same action-approval check as on the normal path.
+
+## Agents
+
+| Model | Launches | Needs |
+| --- | --- | --- |
+| `acp/claude` | `@agentclientprotocol/claude-agent-acp` (runs via `npx`, or `claude-agent-acp` if installed) | Claude Code installed and signed in; Node.js |
+| `acp/opencode` | `opencode acp` | opencode on `PATH`, with a provider configured |
+| `acp/pi` | `pi-acp` | an ACP adapter for pi on `PATH` that forwards MCP servers |
+
+`acp/<agent>/<model>` passes a model name to Claude Code (for example `acp/claude/sonnet`). Set `STRIX_ACP_COMMAND` to launch a different ACP agent command.
+
+### Claude Code
+
+`acp/claude` uses Anthropic's official ACP adapter, which is built on the Claude Agent SDK and runs your own Claude Code installation and login. Strix does not handle your Claude credentials. Check Anthropic's [legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance) for what your plan allows for programmatic use.
+
+Claude Code's built-in tools (Bash, Read, Edit...) are switched off for the scan, and your own `CLAUDE.md`, hooks and MCP servers are not loaded.
+
+### opencode and pi
+
+Only `acp/claude` is isolated. opencode and pi keep their own built-in shell and file tools, which run on your machine and cannot be switched off over ACP. Strix therefore refuses to start them unless you opt in:
+
+```bash
+export STRIX_ACP_ALLOW_HOST_TOOLS=1
+```
+
+Setting it means the agent can read and change files on your host during a scan. Only do so on a machine you are happy to expose.
+
+## Limits
+
+This backend currently runs the root agent only:
+
+- no sub-agents (`create_agent` is not offered), and no `--resume`
+- no LLM cost or token tracking, and `--max-budget` does not apply
+- no context compaction by Strix; the agent manages its own context
+- tool output is text only (images are omitted)

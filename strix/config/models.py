@@ -41,6 +41,7 @@ from openai.types.shared import Reasoning
 
 from strix.agents.prompt import CACHE_POINT
 from strix.config import codex
+from strix.config.acp import is_acp_model
 from strix.config.loader import load_settings
 from strix.config.tool_call_arguments import repair_input
 from strix.config.tool_call_ids import TurnCallIdRewriter, dedupe_input
@@ -740,7 +741,7 @@ def configure_sdk_model_defaults(settings: Settings) -> None:
     request_log.install()
     if settings.telemetry.run_record_timings:
         request_log.register_sink(record_llm_request)
-    if codex.subscription_model(llm.model):
+    if codex.subscription_model(llm.model) or is_acp_model(llm.model):
         return
     _configure_litellm_compatibility()
     _configure_attribution(llm.model)

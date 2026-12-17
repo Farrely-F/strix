@@ -9,6 +9,7 @@ from rich.panel import Panel
 from rich.text import Text
 
 from strix.config import IntegrationSettings, codex, load_settings
+from strix.config.acp import AcpConfigError, acp_agent_name, is_acp_model, resolve_agent
 from strix.interface.utils import (
     check_docker_connection,
     image_exists,
@@ -38,6 +39,16 @@ def validate_environment() -> None:
     missing_optional_vars = []
 
     settings = load_settings()
+
+    if is_acp_model(settings.llm.model):
+        try:
+            resolve_agent(settings.llm.model or "")
+        except AcpConfigError as exc:
+            console.print(f"[red]STRIX_LLM={settings.llm.model}: {exc}[/]")
+            report_error("acp_agent_unavailable")
+            sys.exit(1)
+        logger.info("Environment OK (ACP agent %s)", acp_agent_name(settings.llm.model))
+        return
 
     if codex.subscription_model(settings.llm.model):
         if not codex.is_authenticated():

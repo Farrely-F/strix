@@ -22,6 +22,7 @@ from openai import RateLimitError
 from strix.agents.factory import build_strix_agent, make_child_factory
 from strix.agents.prompt import render_scope_prompt, render_system_prompt
 from strix.config import codex, load_settings
+from strix.config.acp import is_acp_model, resolve_agent
 from strix.config.models import (
     StrixProvider,
     configure_sdk_api_route,
@@ -349,8 +350,15 @@ async def run_strix_scan(
         raise RuntimeError(
             "No LLM model configured. Set STRIX_LLM env or pass model= to run_strix_scan().",
         )
-    if resolved_model != (settings.llm.model or "").strip() and not codex.subscription_model(
-        resolved_model
+    acp_spec = resolve_agent(resolved_model) if is_acp_model(resolved_model) else None
+    if acp_spec is not None and is_resume:
+        raise RuntimeError(
+            f"Cannot resume scan {scan_id}: --resume is not supported with acp/ models yet"
+        )
+    if (
+        resolved_model != (settings.llm.model or "").strip()
+        and not codex.subscription_model(resolved_model)
+        and acp_spec is None
     ):
         configure_sdk_api_route(resolved_model, settings)
     logger.info("LLM model resolved: %s", resolved_model)
@@ -766,6 +774,21 @@ async def run_strix_scan(
             root_status = coordinator.statuses.get(root_id)
 
         set_scan_phase("agent_loop")
+        if acp_spec is not None:
+            from strix.core.acp_backend.runner import run_acp_root
+
+            logger.info("Running root agent on ACP agent %s", acp_spec.name)
+            await run_acp_root(
+                spec=acp_spec,
+                instructions=str(root_agent.instructions or ""),
+                task=root_task,
+                agent_tools=root_agent.tools,
+                context=context,
+                coordinator=coordinator,
+                root_id=root_id,
+                sandbox_session=bundle["session"],
+            )
+            return None
         result = await run_agent_loop(
             agent=root_agent,
             initial_input=initial_input,

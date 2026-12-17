@@ -106,6 +106,7 @@ async def preflight_model_connection(
     settings: Settings | None = None,
 ) -> None:
     """Verify the configured model route before starting a scan."""
+    from strix.config.acp import AcpConfigError, is_acp_model, resolve_agent
     from strix.config.models import (
         StrixProvider,
         configure_sdk_model_defaults,
@@ -113,6 +114,13 @@ async def preflight_model_connection(
         resolve_effort_models,
     )
 
+    if is_acp_model(model_name):
+        # An ACP agent has no model route to probe; check it can be launched.
+        try:
+            resolve_agent(model_name)
+        except AcpConfigError as exc:
+            raise ModelConnectionError(model_name, exc) from exc
+        return
     resolved_settings = load_settings() if settings is None else settings
     check_header_safe_credentials(resolved_settings)
     configure_sdk_model_defaults(resolved_settings)

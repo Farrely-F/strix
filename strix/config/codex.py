@@ -403,4 +403,9 @@ def subscription_model(model_name: str | None) -> str | None:
 
 
 def auth_mode(model_name: str | None) -> str:
-    return "subscription" if subscription_model(model_name) else "api_key"
+    from strix.config.acp import is_acp_model
+
+    # An ACP agent bills through its own login, so Strix sees no per-token cost.
+    return (
+        "subscription" if subscription_model(model_name) or is_acp_model(model_name) else "api_key"
+    )
