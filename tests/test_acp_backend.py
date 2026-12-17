@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 import pytest
+from acp import RequestError
 from acp.schema import (
     AgentMessageChunk,
     ContentToolCallContent,
@@ -29,6 +30,7 @@ from strix.config import codex
 from strix.config.settings import ActionApprovalSettings
 from strix.core import action_approvals
 from strix.core import runner as core_runner
+from strix.core.acp_backend import runner as runner_module
 from strix.core.acp_backend.bridge import ToolBridge, bridge_tools
 from strix.core.acp_backend.runner import (
     AcpBackendError,
@@ -511,3 +513,59 @@ async def test_acp_outcome_lands_on_the_root_status(
     _parents, statuses, _names, errors = await coordinator.graph_snapshot()
     assert statuses["root"] == status
     assert (error in errors.get("root", "")) if error else "root" not in errors
+
+
+class _FlakyConn(_FakeConn):
+    """Fails the first ``failures`` prompts with the given error, then finishes the scan."""
+
+    def __init__(self, client: Any, coordinator: Any, failures: int, message: str) -> None:
+        super().__init__(client, coordinator, deny_turns=0)
+        self.failures = failures
+        self.message = message
+
+    async def prompt(self, *, session_id: str, prompt: list[Any]) -> Any:
+        if self.failures > 0:
+            self.failures -= 1
+            self.prompts.append(prompt[0].text)
+            raise RequestError(-32603, self.message)
+        return await super().prompt(session_id=session_id, prompt=prompt)
+
+
+async def _drive_flaky(failures: int, message: str) -> _FlakyConn:
+    coordinator = SimpleNamespace(statuses={"root": "running"}, budget_stopped=False)
+    client = _StrixAcpClient(root_id="root", tool_names=["exec_command"])
+    conn = _FlakyConn(client, coordinator, failures, message)
+    await _drive(
+        conn,
+        client,
+        spec=acp_config.AcpAgentSpec(name="opencode", command=("x",)),
+        instructions="",
+        task="scan",
+        bridge_url="http://127.0.0.1:1/mcp/",
+        bridge_token="t",  # noqa: S106
+        cwd="/tmp",  # noqa: S108
+        coordinator=coordinator,  # type: ignore[arg-type]
+        root_id="root",
+    )
+    return conn
+
+
+async def test_transient_agent_error_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner_module, "TRANSIENT_RETRY_BASE_SECONDS", 0.0)
+    conn = await _drive_flaky(2, "Internal error: Internal service failure")
+    assert len(conn.prompts) == 3
+    assert "temporary service error" in conn.prompts[1]
+
+
+async def test_permanent_agent_error_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner_module, "TRANSIENT_RETRY_BASE_SECONDS", 0.0)
+    with pytest.raises(RequestError, match="Free usage limit reached"):
+        await _drive_flaky(1, "Internal error: Free usage limit reached")
+
+
+async def test_transient_errors_give_up_after_the_retry_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runner_module, "TRANSIENT_RETRY_BASE_SECONDS", 0.0)
+    with pytest.raises(RequestError, match="service failure"):
+        await _drive_flaky(99, "Internal service failure")

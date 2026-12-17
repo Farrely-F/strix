@@ -51,6 +51,37 @@ UNSANDBOXED_ENV = "STRIX_ACP_ALLOW_HOST_TOOLS"
 # How many times a root that stops without calling the finish tool is told to continue.
 MAX_FINISH_NUDGES = 3
 
+# Temporary agent/provider errors (an overloaded or failing model service) are retried.
+MAX_TRANSIENT_RETRIES = 6
+TRANSIENT_RETRY_BASE_SECONDS = 5.0
+TRANSIENT_RETRY_MAX_SECONDS = 60.0
+_TRANSIENT_MARKERS = (
+    "service failure",
+    "service unavailable",
+    "overloaded",
+    "temporarily",
+    "timeout",
+    "timed out",
+    "rate limit",
+    "too many requests",
+    "bad gateway",
+    "connection",
+    "429",
+    "502",
+    "503",
+    "504",
+)
+_PERMANENT_MARKERS = ("limit reached", "quota", "billing", "suspended", "authentication")
+
+
+def is_transient_agent_error(exc: BaseException) -> bool:
+    """Whether an error from the agent's prompt call is worth retrying after a pause."""
+    text = str(exc).lower()
+    if any(marker in text for marker in _PERMANENT_MARKERS):
+        return False
+    return any(marker in text for marker in _TRANSIENT_MARKERS)
+
+
 # How many turns a rejected host-tool request may cut short before the scan is abandoned.
 MAX_DENIED_TURNS = 10
 
@@ -511,7 +542,7 @@ async def _prompt_turn(conn: Any, session_id: str, prompt: str, halted: Callable
             await watcher
 
 
-async def _drive(
+async def _drive(  # noqa: PLR0915
     conn: Any,
     client: _StrixAcpClient,
     *,
@@ -564,7 +595,7 @@ async def _drive(
 
     prompt = _first_prompt(spec, instructions, task)
     report(f"Waiting for the {spec.name} agent to start working")
-    nudges = denials = 0
+    nudges = denials = retries = 0
 
     def halted() -> bool:
         return bool(coordinator.budget_stopped) or (
@@ -576,7 +607,35 @@ async def _drive(
             await conn.cancel(session_id=session_id)
             return
         client.denied.clear()
-        response = await _prompt_turn(conn, session_id, prompt, halted)
+        try:
+            response = await _prompt_turn(conn, session_id, prompt, halted)
+        except RequestError as exc:
+            client.flush()
+            if not is_transient_agent_error(exc) or retries >= MAX_TRANSIENT_RETRIES:
+                raise
+            retries += 1
+            delay = min(
+                TRANSIENT_RETRY_BASE_SECONDS * 2 ** (retries - 1), TRANSIENT_RETRY_MAX_SECONDS
+            )
+            logger.warning(
+                "ACP agent %s hit a temporary error (%s); retrying in %.0fs (%d/%d)",
+                spec.name,
+                exc,
+                delay,
+                retries,
+                MAX_TRANSIENT_RETRIES,
+            )
+            report(
+                f"The {spec.name} agent hit a temporary error; retrying "
+                f"({retries}/{MAX_TRANSIENT_RETRIES})"
+            )
+            await asyncio.sleep(delay)
+            prompt = (
+                "The previous turn was interrupted by a temporary service error. "
+                "Continue the scan from exactly where you were."
+            )
+            continue
+        retries = 0
         client.flush()
         logger.info("ACP turn ended: %s", response.stop_reason)
         if coordinator.statuses.get(root_id) == "completed" or halted():
