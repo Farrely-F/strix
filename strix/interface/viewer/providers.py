@@ -19,6 +19,7 @@ from strix.config.loader import (
     read_saved_env,
     save_env_values,
 )
+from strix.config.models import credentials_route
 
 
 PRESETS: list[dict[str, Any]] = [
@@ -90,6 +91,7 @@ PRESETS: list[dict[str, Any]] = [
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 API_TYPES = ("responses", "chat_completions")
 
+NO_KEY_SENTINEL = "not-provided"
 _MAX_FIELD = 2048
 _TEST_TIMEOUT_S = 30
 
@@ -135,7 +137,7 @@ def _clean(value: Any, *, limit: int = _MAX_FIELD) -> str | None:
     return str(value)
 
 
-def save_config(body: dict[str, Any]) -> dict[str, Any]:
+def save_config(body: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0912
     """Validate ``body`` and write it to the saved config. Raises ValueError."""
     model = _clean(body.get("model"))
     if not model:
@@ -161,15 +163,17 @@ def save_config(body: dict[str, Any]) -> dict[str, Any]:
         for alias in llm_field_aliases("api_key"):
             updates[alias] = None
         updates[llm_field_aliases("api_key")[0]] = api_key or None
-    # A stored key belongs to the destination it was saved with. If the provider
-    # or base URL changes and no new key is typed, drop it instead of sending it
-    # somewhere new.
+    # Stored credentials belong to the destination they were saved with. If the
+    # provider or base URL changes, drop the stored key (unless a new one is
+    # typed) and the stored headers/body, which can carry auth too.
     saved = load_settings().llm
-    if api_key is None and not _same_destination(
-        model, api_base, saved.model or "", saved.api_base or ""
-    ):
-        for alias in llm_field_aliases("api_key"):
-            updates[alias] = None
+    if not _same_destination(model, api_base, saved.model or "", saved.api_base or ""):
+        if api_key is None:
+            for alias in llm_field_aliases("api_key"):
+                updates[alias] = None
+        for name in ("extra_headers", "extra_body"):
+            for alias in llm_field_aliases(name):
+                updates[alias] = None
     # A model change makes the stored per-effort sub-agent models stale.
     if model != (read_saved_env().get("STRIX_LLM") or ""):
         for alias in llm_field_aliases("effort_models"):
@@ -181,9 +185,9 @@ def save_config(body: dict[str, Any]) -> dict[str, Any]:
 
 def _same_destination(model: str, api_base: str, saved_model: str, saved_base: str) -> bool:
     """True when ``model``/``api_base`` send to the same place the stored key belongs to."""
-    provider = model.split("/", 1)[0].lower()
-    saved_provider = saved_model.split("/", 1)[0].lower()
-    return provider == saved_provider and api_base.rstrip("/") == saved_base.rstrip("/")
+    return credentials_route(model) == credentials_route(saved_model) and api_base.rstrip(
+        "/"
+    ) == saved_base.rstrip("/")
 
 
 def _scrub(text: str, secrets: list[str]) -> str:
@@ -216,12 +220,12 @@ def test_connection(body: dict[str, Any]) -> dict[str, Any]:
         api_key: str | None = typed_key
     elif _same_destination(model, api_base, llm.model or "", llm.api_base or ""):
         api_key = llm.api_key
-    elif api_base:
-        # A new custom endpoint never receives the stored key, and litellm must
-        # not fall back to a key from the environment for it.
-        api_key = "not-provided"
     else:
-        api_key = None  # provider's own endpoint; its own env key may apply
+        api_key = None
+    if api_base and not api_key:
+        # Never let litellm fall back to a key from the environment for a custom
+        # endpoint; a keyless local server ignores this placeholder.
+        api_key = NO_KEY_SENTINEL
     secrets = [api_key or ""]
     try:
         import litellm  # noqa: PLC0415

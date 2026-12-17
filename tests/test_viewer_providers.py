@@ -217,3 +217,33 @@ def test_connection_test_never_sends_the_stored_key_to_a_new_endpoint(
     providers.test_connection({"model": "openai/a", "api_base": "https://good.example/v1"})
     assert seen[0]["api_key"] == "not-provided"
     assert seen[1]["api_key"] == "sk-stored"
+
+
+def test_custom_endpoint_never_gets_a_none_key_and_destination_change_drops_headers(
+    isolated_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def fake(**kwargs: Any) -> Any:
+        seen.append(kwargs)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr("litellm.completion", fake)
+    providers.test_connection(
+        {"model": "openai/a", "api_key": "", "api_base": "https://new.example/v1"}
+    )
+    assert seen[0]["api_key"] == providers.NO_KEY_SENTINEL
+
+    isolated_config.write_text(
+        json.dumps(
+            {
+                "env": {
+                    "STRIX_LLM": "openai/a",
+                    "LLM_API_BASE": "https://a.example/v1",
+                    "LLM_EXTRA_HEADERS": '{"X-Auth": "t"}',
+                }
+            }
+        )
+    )
+    providers.save_config({"model": "openai/a", "api_base": "https://b.example/v1"})
+    assert "LLM_EXTRA_HEADERS" not in _saved(isolated_config)

@@ -821,6 +821,9 @@ def _credentials_route(model_name: str) -> str:
     return prefix if rest else "openai"
 
 
+credentials_route = _credentials_route
+
+
 def _mirror_api_key_to_provider_env(model_name: str | None, api_key: str) -> None:
     if not model_name:
         return
