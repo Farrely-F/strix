@@ -422,8 +422,11 @@ def _first_prompt(spec: AcpAgentSpec, instructions: str, task: Any) -> str:
         "Strix tools are provided by the MCP server named "
         f"`{SERVER_NAME}` (tool names may be shown prefixed with it). "
         "`exec_command` runs commands in the pentest sandbox; use it for all commands. "
-        "Do not try to use any other shell or file tool. You must end the scan by calling "
-        "the finish tool.\n\n"
+        "The target and its sources exist ONLY inside that sandbox (under /workspace), not on "
+        "this machine. Your own built-in tools (read, glob, grep, list, edit, write, bash, "
+        "webfetch, task/subagent) act on the host, cannot see /workspace, and are denied: "
+        "read files with `exec_command` (cat, sed -n, rg) instead. You must end the scan by "
+        "calling the finish tool.\n\n"
     )
     if spec.name == "claude":
         return f"{intro}{task_text}"
