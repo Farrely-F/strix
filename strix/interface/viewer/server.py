@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from strix.core.paths import run_record_path
 from strix.interface.viewer import auth, providers
+from strix.interface.viewer.scans import ScanError, ScanManager
 from strix.interface.viewer.transcript import (
     build_run_state,
     primary_target,
@@ -126,6 +127,7 @@ class _ViewerState:
         approval_state: Callable[[], dict[str, Any]] | None = None,
         approval_decide: Callable[[str, bool], bool] | None = None,
         base_dir: Path | None = None,
+        can_launch: bool = False,
     ) -> None:
         self.run_dir = run_dir
         self.assets_dir = assets_dir
@@ -136,6 +138,8 @@ class _ViewerState:
                 raise ValueError("base_dir is required when there is no run")
             base_dir = run_dir.parent
         self.base_dir = base_dir
+        # Starting a scan runs a process, so only a loopback-bound viewer offers it.
+        self.scans: ScanManager | None = ScanManager(base_dir) if can_launch else None
         # Set only when the viewer runs inside a live scan process (the TUI
         # launcher), which can deliver a message to a running agent. Absent for
         # standalone ``strix view`` / finished runs, so steering is unavailable.
@@ -209,6 +213,8 @@ def _make_handler(state: _ViewerState) -> type[BaseHTTPRequestHandler]:
                     self._handle_providers_save()
                 elif path == "/api/providers/test":
                     self._handle_providers_test()
+                elif path in {"/api/scan/start", "/api/scan/stop"}:
+                    self._handle_scan(path.rsplit("/", 1)[1])
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
             except BrokenPipeError:
@@ -280,8 +286,15 @@ def _make_handler(state: _ViewerState) -> type[BaseHTTPRequestHandler]:
                         "can_steer": state.steer_handler is not None,
                         "has_run": state.run_dir is not None,
                         "can_configure": True,
+                        "can_launch": state.scans is not None,
                     },
                 )
+                return
+            if path == "/api/scan":
+                if not self._has_session() or state.scans is None:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
+                    return
+                self._send_json(HTTPStatus.OK, state.scans.status())
                 return
             if path == "/api/providers":
                 if not self._has_session():
@@ -514,6 +527,27 @@ def _make_handler(state: _ViewerState) -> type[BaseHTTPRequestHandler]:
                 return False
             return True
 
+        def _handle_scan(self, action: str) -> None:
+            if not self._config_write_allowed():
+                return
+            if state.scans is None:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "launch_unavailable"})
+                return
+            try:
+                if action == "start":
+                    result = state.scans.start(self._read_body())
+                else:
+                    result = state.scans.stop()
+            except ScanError as exc:
+                status = (
+                    HTTPStatus.CONFLICT
+                    if str(exc) == "scan_already_running"
+                    else HTTPStatus.BAD_REQUEST
+                )
+                self._send_json(status, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+
         def _handle_providers_save(self) -> None:
             if not self._config_write_allowed():
                 return
@@ -691,6 +725,7 @@ def serve(
         approval_state=approval_state,
         approval_decide=approval_decide,
         base_dir=base_dir,
+        can_launch=host in {"127.0.0.1", "localhost", "::1"},
     )
     handler = _make_handler(state)
 
@@ -703,6 +738,8 @@ def serve(
         httpd = ThreadingHTTPServer((host, 0), handler)
 
     httpd.daemon_threads = True
+    # Lets the launcher stop a scan it started when the viewer exits.
+    httpd.scan_manager = state.scans  # type: ignore[attr-defined]
     bound_port = int(httpd.server_address[1])
     state.cookie_name = f"{SESSION_COOKIE_PREFIX}_{bound_port}"
     url = f"http://{host}:{bound_port}"

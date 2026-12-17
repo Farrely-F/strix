@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from strix.config import loader
 from strix.interface.viewer import providers
+from strix.interface.viewer import scans as scans_mod
+from strix.interface.viewer.scans import ScanError, ScanManager, validate_target
 from strix.interface.viewer.server import serve
 
 
@@ -270,3 +274,110 @@ def test_destination_check_uses_the_saved_file_not_env_overrides(
     monkeypatch.setattr(loader, "_cached", None)
     providers.save_config({"model": "openai/a", "api_base": "https://evil.example/v1"})
     assert "LLM_API_KEY" not in _saved(isolated_config)
+
+
+# --- scan launch ---------------------------------------------------------------
+
+
+def test_scan_target_validation(tmp_path: Path) -> None:
+
+    assert validate_target("https://example.com/app") == "https://example.com/app"
+    assert validate_target(str(tmp_path)) == str(tmp_path.resolve())
+    for bad in ("", "file:///etc/passwd", "ftp://x", "http://", "-rf", "no/such/dir", 5, "a\nb"):
+        with pytest.raises(ScanError):
+            validate_target(bad)
+
+
+def test_scan_start_stop_and_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STRIX_LLM", "openai/x")
+    monkeypatch.setattr(loader, "_cached", None)
+    base = tmp_path / "strix_runs"
+    mgr = ScanManager(base, log_dir=tmp_path / "logs")
+    with pytest.raises(ScanError, match="invalid_scan_mode"):
+        mgr.start({"target": str(tmp_path), "scan_mode": "reckless"})
+
+    # Replace the scan with a stand-in that writes a run record, then sleeps.
+    code = (
+        "import json,pathlib,time,sys;"
+        "d=pathlib.Path('strix_runs/run-1');d.mkdir(parents=True);"
+        "(d/'run.json').write_text(json.dumps({'run_name':'run-1'}));"
+        "print(sys.argv[1:], flush=True);time.sleep(60)"
+    )
+    monkeypatch.setattr(scans_mod, "_ENTRY", code)
+    status = mgr.start({"target": str(tmp_path), "scan_mode": "quick", "instruction": "-x look"})
+    try:
+        assert status["state"] == "running"
+        with pytest.raises(ScanError, match="scan_already_running"):
+            mgr.start({"target": str(tmp_path)})
+        for _ in range(50):
+            status = mgr.status()
+            if status["run"]:
+                break
+            time.sleep(0.1)
+        assert status["run"] == "run-1"
+        joined = " ".join(status["log_tail"])
+        assert f"--target={tmp_path.resolve()}" in joined
+        assert "--instruction=-x look" in joined
+    finally:
+        mgr.stop()
+        for _ in range(100):
+            if mgr.status()["state"] == "stopped":
+                break
+            time.sleep(0.1)
+    assert mgr.status()["state"] == "stopped"
+
+
+def test_scan_requires_a_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "strix.interface.viewer.scans.load_settings",
+        lambda: SimpleNamespace(llm=SimpleNamespace(model=None)),
+    )
+    with pytest.raises(ScanError, match="no_provider"):
+        ScanManager(tmp_path / "strix_runs", log_dir=tmp_path / "l").start(
+            {"target": str(tmp_path)}
+        )
+
+
+def test_scan_endpoints_are_guarded_and_loopback_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bundle(tmp_path, monkeypatch)
+    httpd, url, token = serve(None, base_dir=tmp_path / "strix_runs", open_browser=False)
+    try:
+        cookie = _cookie(url, token)
+        assert _call(f"{url}/api/capabilities")[1]["can_launch"] is True
+        assert _call(f"{url}/api/scan")[0] == 403
+        assert _call(f"{url}/api/scan", cookie=cookie)[1] == {"state": "idle"}
+        body = {"target": "https://example.com"}
+        assert _call(f"{url}/api/scan/start", method="POST", body=body)[0] == 403
+        assert (
+            _call(f"{url}/api/scan/start", method="POST", body=body, cookie=cookie, header=False)[0]
+            == 403
+        )
+        status, err = _call(
+            f"{url}/api/scan/start", method="POST", body={"target": ""}, cookie=cookie
+        )
+        assert (status, err["error"]) == (400, "invalid_target")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    httpd, url, token = serve(
+        None, base_dir=tmp_path / "strix_runs", host="0.0.0.0", open_browser=False
+    )
+    try:
+        port_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        cookie = _cookie(port_url, token)
+        assert _call(f"{port_url}/api/capabilities")[1]["can_launch"] is False
+        assert (
+            _call(
+                f"{port_url}/api/scan/start",
+                method="POST",
+                body={"target": "https://a.example"},
+                cookie=cookie,
+            )[0]
+            == 403
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

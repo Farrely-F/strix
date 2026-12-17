@@ -42,13 +42,14 @@ import { runTitle } from "@/lib/target-utils";
 import Sidebar from "@/components/Sidebar";
 import PastRunsView from "@/components/PastRunsView";
 import ProvidersView from "@/components/ProvidersView";
+import NewScanView from "@/components/NewScanView";
 import EmailReportView from "@/components/EmailReportView";
 import { RunDetails } from "@/components/RunDetails";
 import { TrustToast } from "@/components/TrustToast";
 import FeedbackView from "@/components/FeedbackView";
 import { ProInlineCta } from "@/components/ProCta";
 
-export type View = "overview" | "issues" | "agents" | "history" | "email" | "feedback" | "providers";
+export type View = "overview" | "issues" | "agents" | "history" | "email" | "feedback" | "providers" | "scan";
 
 const TRUST_BANNER =
   "Your findings stay on your machine. They're rendered here locally in your browser and never uploaded or stored by Strix.";
@@ -71,6 +72,7 @@ export default function App() {
   const [canSteer, setCanSteer] = useState(false);
   // False when the dashboard was opened with no run (settings and history only).
   const [hasRun, setHasRun] = useState<boolean | null>(null);
+  const [canLaunch, setCanLaunch] = useState(false);
 
   const refreshAuth = useCallback(async () => {
     try {
@@ -96,6 +98,7 @@ export default function App() {
       .then((caps) => {
         setCanSteer(caps.can_steer);
         setHasRun(caps.has_run);
+        setCanLaunch(caps.can_launch);
         if (!caps.has_run) setView("providers");
       })
       .catch(() => {
@@ -290,6 +293,7 @@ export default function App() {
         runCount={runs?.count ?? 0}
         finished={run?.finished ?? false}
         verified={verified}
+        canLaunch={canLaunch}
         email={auth?.email ?? null}
         onOpenEmail={openEmail}
         onOpenHistory={openHistory}
@@ -336,7 +340,7 @@ export default function App() {
         </div>
 
         <div className="max-w-[88rem] mx-auto px-3 sm:px-6 py-8 sm:py-12 space-y-6">
-          {error && !run && view !== "history" && view !== "email" && view !== "providers" && (
+          {error && !run && view !== "history" && view !== "email" && view !== "providers" && view !== "scan" && (
             <div className="rounded-lg px-4 py-3 flex gap-3 items-start border border-red-500/30 bg-red-500/5">
               <AlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5 text-red-400" aria-hidden="true" />
               <p className="text-sm text-red-300">{error}</p>
@@ -365,6 +369,13 @@ export default function App() {
             <FeedbackView
               defaultEmail={auth?.email ?? null}
               onExit={(dest) => setView(dest)}
+            />
+          ) : view === "scan" ? (
+            <NewScanView
+              onOpenRun={(name) => {
+                selectRun(name);
+                setView("overview");
+              }}
             />
           ) : view === "providers" ? (
             <ProvidersView />

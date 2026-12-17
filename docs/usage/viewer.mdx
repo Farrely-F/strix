@@ -41,6 +41,8 @@ The UI ships prebuilt with Strix, so there is no extra install and no JavaScript
 - **History** — browse past runs on this machine and move between them. No account or email verification is needed.
 - **Providers** — set the LLM Strix scans with: a preset (OpenAI, Anthropic, OpenRouter, Vercel AI Gateway, Ollama, a custom OpenAI-compatible endpoint, or an `acp/` agent), the model, API base URL, API key and reasoning effort. A **Test connection** button checks the settings before you save them. Settings are saved to `~/.strix/cli-config.json`, the file the CLI reads. API keys are write-only: the dashboard never shows a stored key. An environment variable such as `STRIX_LLM` still overrides the saved value, and the page tells you when it does.
 
+- **New scan** — start a scan from the browser: a URL or local folder, the scan mode and optional instructions. It runs the same `strix` scan as the CLI, using the saved provider, with a Stop button and the end of the scan's output if it fails. It is offered only when the viewer is bound to localhost, runs one scan at a time, and stops the scan if you quit `strix ui` with Ctrl-C.
+
 `strix ui` and `strix view` work with no runs, so you can configure a provider before the first scan. Changes to settings require the tokened link printed at startup.
 - **Reports** — generate a shareable report and send it by email. Verify your email address first.
 

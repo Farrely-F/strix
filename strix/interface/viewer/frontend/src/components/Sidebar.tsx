@@ -6,6 +6,7 @@ import {
   History,
   KeyRound,
   Mail,
+  Play,
   LogOut,
   ChevronsUpDown,
 } from "lucide-react";
@@ -44,6 +45,7 @@ interface SidebarProps {
   runCount: number;
   finished: boolean;
   verified: boolean;
+  canLaunch: boolean;
   email: string | null;
   onOpenEmail: () => void;
   onOpenHistory: () => void;
@@ -70,6 +72,7 @@ export default function Sidebar({
   runCount,
   finished,
   verified,
+  canLaunch,
   email,
   onOpenEmail,
   onOpenHistory,
@@ -254,6 +257,14 @@ export default function Sidebar({
             )}
             {mcpConnections.length > 0 && (
               <McpConnectionsPanel connections={mcpConnections} inUse={mcpInUse} />
+            )}
+            {canLaunch && (
+              <NavItem
+                icon={<Play className="h-4 w-4" />}
+                label="New scan"
+                active={view === "scan"}
+                onClick={() => onSelectView("scan")}
+              />
             )}
             <NavItem
               icon={<KeyRound className="h-4 w-4" />}

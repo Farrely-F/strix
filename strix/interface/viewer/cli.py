@@ -107,6 +107,10 @@ def run_view(argv: list[str]) -> None:
     except KeyboardInterrupt:
         console.print("\n[dim]Viewer stopped.[/]")
     finally:
+        scans = getattr(httpd, "scan_manager", None)
+        if scans is not None and scans.status().get("state") == "running":
+            console.print("[dim]Stopping the scan this viewer started...[/]")
+            scans.shutdown()
         httpd.shutdown()
         httpd.server_close()
 

@@ -247,6 +247,8 @@ export interface Capabilities {
   can_steer: boolean;
   /** False when the dashboard was opened without a run (`strix view` on an empty machine). */
   has_run: boolean;
+  /** True only when the viewer is bound to loopback, so a browser may start a scan. */
+  can_launch: boolean;
 }
 
 export type SteerResult = { ok: true } | { ok: false; error: string };
@@ -254,7 +256,7 @@ export type SteerResult = { ok: true } | { ok: false; error: string };
 /** GET /api/capabilities. can_steer is true only inside a live in-TUI scan. */
 export async function fetchCapabilities(): Promise<Capabilities> {
   const obj = (await getJson("/api/capabilities")) as Partial<Capabilities>;
-  return { can_steer: obj?.can_steer === true, has_run: obj?.has_run !== false };
+  return { can_steer: obj?.can_steer === true, has_run: obj?.has_run !== false, can_launch: obj?.can_launch === true };
 }
 
 /** POST /api/agents/steer. Sends a steering instruction to a running agent. */
@@ -387,3 +389,37 @@ export async function testProviders(input: ProviderInput): Promise<ProviderTestR
     ? { ok: true, detail: String(data.detail ?? "") }
     : { ok: false, error: String(data.error ?? "failed") };
 }
+
+// --- Scan launch ---------------------------------------------------------------
+
+export interface ScanStatus {
+  state: "idle" | "running" | "stopping" | "stopped" | "finished" | "failed";
+  exit_code?: number | null;
+  target?: string;
+  scan_mode?: string;
+  run?: string | null;
+  started_at?: number;
+  log_tail?: string[];
+}
+
+export interface ScanInput {
+  target: string;
+  scan_mode: string;
+  instruction: string;
+}
+
+export async function fetchScan(): Promise<ScanStatus> {
+  return (await getJson("/api/scan")) as ScanStatus;
+}
+
+async function scanAction(
+  action: "start" | "stop",
+  body: Record<string, unknown>
+): Promise<{ ok: true; status: ScanStatus } | { ok: false; error: string }> {
+  const { ok, data } = await configPost(`/api/scan/${action}`, body);
+  if (!ok) return { ok: false, error: String(data.error ?? "failed") };
+  return { ok: true, status: data as unknown as ScanStatus };
+}
+
+export const startScan = (input: ScanInput) => scanAction("start", { ...input });
+export const stopScan = () => scanAction("stop", {});
