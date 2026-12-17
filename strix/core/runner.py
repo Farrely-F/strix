@@ -226,6 +226,34 @@ def _compose_root_instructions_override(
     )
 
 
+async def _run_acp_root_tracked(
+    *, coordinator: AgentCoordinator, root_id: str, **kwargs: Any
+) -> None:
+    """Run the root on an ACP agent and leave its outcome on the root's status.
+
+    The SDK loop marks a root that fails or stops without finishing; the ACP
+    agent runs its own loop, so this does it here. Without it a failed ACP run
+    still shows its root as running, which hides the error in the TUI.
+    """
+    from strix.core.acp_backend.runner import run_acp_root
+
+    try:
+        await run_acp_root(coordinator=coordinator, root_id=root_id, **kwargs)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            await coordinator.set_status(
+                root_id, "failed", error=str(exc) or exc.__class__.__name__
+            )
+        raise
+    if coordinator.statuses.get(root_id) not in {"completed", "stopped"}:
+        await coordinator.set_status(
+            root_id,
+            "failed",
+            error="The ACP agent stopped without calling the finish tool; "
+            "no final report was written.",
+        )
+
+
 def _effort_model(models: Sequence[str], effort: int | None) -> str:
     """The model at ``effort``, counted from 1. A single model takes any effort."""
     if len(models) == 1:
@@ -779,10 +807,8 @@ async def run_strix_scan(
 
         set_scan_phase("agent_loop")
         if acp_spec is not None:
-            from strix.core.acp_backend.runner import run_acp_root
-
             logger.info("Running root agent on ACP agent %s", acp_spec.name)
-            await run_acp_root(
+            await _run_acp_root_tracked(
                 spec=acp_spec,
                 instructions=str(root_agent.instructions or ""),
                 task=root_task,

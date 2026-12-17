@@ -28,6 +28,7 @@ from strix.config import acp as acp_config
 from strix.config import codex
 from strix.config.settings import ActionApprovalSettings
 from strix.core import action_approvals
+from strix.core import runner as core_runner
 from strix.core.acp_backend.bridge import ToolBridge, bridge_tools
 from strix.core.acp_backend.runner import (
     AcpBackendError,
@@ -36,6 +37,7 @@ from strix.core.acp_backend.runner import (
     pick_model_value,
     run_acp_root,
 )
+from strix.core.agents import AgentCoordinator
 from strix.interface import utils
 from strix.interface.tui.live_view import TuiLiveView
 from strix.report import dedupe
@@ -478,3 +480,34 @@ async def test_acp_model_is_never_used_as_the_approval_judge(
         await judge.evaluate({"tool": "exec_command", "arguments": {"cmd": "id"}})
     # Not retried: there is no model to come back.
     assert action_approvals._permanent_judge_error(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "status", "error"),
+    [
+        ("raise", "failed", "ended the scan early"),
+        ("no_finish", "failed", "without calling the finish tool"),
+        ("finish", "completed", None),
+    ],
+)
+async def test_acp_outcome_lands_on_the_root_status(
+    monkeypatch: pytest.MonkeyPatch, outcome: str, status: str, error: str | None
+) -> None:
+    coordinator = AgentCoordinator()
+    await coordinator.register("root", "Root Agent", None)
+
+    async def fake_run(*, coordinator: AgentCoordinator, root_id: str, **_kw: Any) -> None:
+        if outcome == "raise":
+            raise AcpBackendError("The ACP agent ended the scan early (cancelled).")
+        if outcome == "finish":
+            await coordinator.set_status(root_id, "completed")
+
+    monkeypatch.setattr("strix.core.acp_backend.runner.run_acp_root", fake_run)
+    if outcome == "raise":
+        with pytest.raises(AcpBackendError):
+            await core_runner._run_acp_root_tracked(coordinator=coordinator, root_id="root")
+    else:
+        await core_runner._run_acp_root_tracked(coordinator=coordinator, root_id="root")
+    _parents, statuses, _names, errors = await coordinator.graph_snapshot()
+    assert statuses["root"] == status
+    assert (error in errors.get("root", "")) if error else "root" not in errors
